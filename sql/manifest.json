@@ -30,7 +30,7 @@
     {
       "version": "0.4.0",
       "file": "migrations/006_authorize.sql",
-      "checksum": "9e54cec11571c56a98bda6aa9911dc0249d6cb853e9ae31819b1a102171a3aec"
+      "checksum": "57ce4dc4398c173ca1b57bd668989973b8413b3bca1cd82624de29f3ae904c76"
     },
     {
       "version": "0.4.0",
@@ -85,7 +85,7 @@
     {
       "version": "0.4.0",
       "file": "migrations/017_api_boundary.sql",
-      "checksum": "ba865392b362543ff30a76aaf4dc53ed81f8e193232f16fddc0f6635ede32ffe"
+      "checksum": "0807fdb7ed1afa27525bef403bf68484a0be78963a33be7a9fea2e0ba7f5587a"
     }
   ]
 }

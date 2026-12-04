@@ -33,6 +33,7 @@ create or replace function api.access_level(
 returns text
 language sql
 stable
+parallel safe
 security definer
 set search_path = ''
 as $$
@@ -48,6 +49,7 @@ create or replace function api.access_level_any(
 returns text
 language sql
 stable
+parallel safe
 security definer
 set search_path = ''
 as $$
@@ -64,6 +66,7 @@ create or replace function api.has_access(
 returns boolean
 language sql
 stable
+parallel safe
 security definer
 set search_path = ''
 as $$
@@ -80,6 +83,7 @@ create or replace function api.has_access_any(
 returns boolean
 language sql
 stable
+parallel safe
 security definer
 set search_path = ''
 as $$
@@ -95,10 +99,42 @@ create or replace function api.authorize(
 returns boolean
 language sql
 stable
+parallel safe
 security definer
 set search_path = ''
 as $$
   select multitenancy.authorize($1, $2, $3);
+$$;
+
+-- Set-based RLS InitPlan accelerator: tenant_ids where caller has tenant-wide access >= required level
+create or replace function api.authorized_tenant_ids(
+  p_permission_key  text,
+  p_required_access text default 'own'
+)
+returns uuid[]
+language sql
+stable
+parallel safe
+security definer
+set search_path = ''
+as $$
+  select multitenancy.authorized_tenant_ids($1, $2);
+$$;
+
+-- Set-based RLS InitPlan accelerator: reachable scope_ids (via scope_ancestors) where caller has scoped access >= required level
+create or replace function api.authorized_scope_ids(
+  p_permission_key  text,
+  p_required_access text default 'own',
+  p_tenant_id       uuid default null
+)
+returns uuid[]
+language sql
+stable
+parallel safe
+security definer
+set search_path = ''
+as $$
+  select multitenancy.authorized_scope_ids($1, $2, $3);
 $$;
 
 -- Table trigger: enforce tenant and scope foreign key immutability
@@ -242,6 +278,8 @@ grant execute on function
   api.has_access(uuid, text, uuid[], text),
   api.has_access_any(uuid, text, uuid[], text),
   api.authorize(uuid, text, uuid[]),
+  api.authorized_tenant_ids(text, text),
+  api.authorized_scope_ids(text, text, uuid),
   api.enforce_protected_keys_immutable()
 to authenticated;
 

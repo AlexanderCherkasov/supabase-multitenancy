@@ -1,6 +1,6 @@
 -- 07_precision_scoped_rbac.sql — v0.4.0 groups, hierarchical scopes, expires_at, scoped isolation
 begin;
-select plan(28);
+select plan(34);
 
 -- 1. Schema, RLS, and API boundary checks for v0.4.0
 select has_table('multitenancy', 'scope_ancestors', 'scope_ancestors closure table exists');
@@ -18,6 +18,8 @@ select ok((select relrowsecurity from pg_class where relname='group_members' and
 
 select has_function('api', 'access_level_any', array['uuid','text','uuid[]'], 'api.access_level_any exists');
 select has_function('api', 'has_access_any', array['uuid','text','uuid[]','text'], 'api.has_access_any exists');
+select has_function('api', 'authorized_tenant_ids', array['text','text'], 'api.authorized_tenant_ids exists');
+select has_function('api', 'authorized_scope_ids', array['text','text','uuid'], 'api.authorized_scope_ids exists');
 select ok(
   exists (select 1 from multitenancy.permissions where key = 'multitenancy.scopes.read' and origin = 'package'),
   'multitenancy.scopes.read package permission exists'
@@ -165,6 +167,16 @@ select is(
   2,
   'Doctor 1 context(scopes) sees ONLY Patient A and Assignment A1 (2 scopes, never Dept South / Patient D)'
 );
+select is(
+  api.authorized_tenant_ids('pgtap_cases.read', 'all'),
+  '{}'::uuid[],
+  'Scoped Doctor 1 gets empty authorized_tenant_ids'
+);
+select ok(
+  api.authorized_scope_ids('pgtap_cases.read', 'all') @> array[current_setting('pgtap.pat_a')::uuid, current_setting('pgtap.assign_a1')::uuid]
+  and not (api.authorized_scope_ids('pgtap_cases.read', 'all') @> array[current_setting('pgtap.pat_d')::uuid]),
+  'Doctor 1 authorized_scope_ids contains Patient A + Assignment A1 and excludes Patient D'
+);
 
 -- Group member inherits Dept North -> Patient A -> Assignment A1
 select set_config('request.jwt.claim.sub', current_setting('pgtap.team_id'), true) is not null;
@@ -172,6 +184,11 @@ select is(
   api.access_level(current_setting('pgtap.tenant_id')::uuid, 'pgtap_cases.read', array[current_setting('pgtap.assign_a1')::uuid]),
   'all',
   'Group member inherits access across 2 levels via group grant on Dept North'
+);
+select ok(
+  api.authorized_scope_ids('pgtap_cases.read', 'all') @> array[current_setting('pgtap.dept_n')::uuid, current_setting('pgtap.pat_a')::uuid, current_setting('pgtap.assign_a1')::uuid]
+  and not (api.authorized_scope_ids('pgtap_cases.read', 'all') @> array[current_setting('pgtap.pat_d')::uuid]),
+  'Group member authorized_scope_ids expands Dept North -> Patient A -> Assignment A1 and excludes Patient D'
 );
 
 -- Expired group membership denies immediately, then restore for move test
@@ -197,6 +214,11 @@ select is(
   api.access_level(current_setting('pgtap.tenant_id')::uuid, 'pgtap_cases.read', array[current_setting('pgtap.pat_a')::uuid]),
   'none',
   'Expired role_assignment returns none immediately'
+);
+select is(
+  api.authorized_scope_ids('pgtap_cases.read', 'own'),
+  '{}'::uuid[],
+  'Expired role_assignment returns empty authorized_scope_ids'
 );
 
 -- Cycle detection on scope move

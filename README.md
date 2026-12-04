@@ -157,6 +157,30 @@ using (
 );
 ```
 
+#### ⚡ Scenario A (Fast List / High-Throughput `InitPlan` SELECT — 10×–190× faster on large lists)
+For tables that serve large paginated lists, feeds, or dashboards (50–1,000+ rows per query), use the set-based `InitPlan` accelerators `api.authorized_tenant_ids()` and `api.authorized_scope_ids()`. Because they take zero row columns, PostgreSQL evaluates them **once per query** as a lazy `InitPlan` instead of once per row:
+
+```sql
+create policy "documents_select_fast" on public.documents
+for select to authenticated
+using (
+  tenant_id = any ((select api.authorized_tenant_ids('documents.read', 'all'))::uuid[])
+  or project_id = any ((select api.authorized_scope_ids('documents.read', 'all'))::uuid[])
+  or (
+    author_id = (select auth.uid())
+    and (
+      tenant_id = any ((select api.authorized_tenant_ids('documents.read', 'own'))::uuid[])
+      or project_id = any ((select api.authorized_scope_ids('documents.read', 'own'))::uuid[])
+    )
+  )
+);
+```
+
+> ⚠️ **Requirements for `InitPlan` `SELECT` policies:**
+> 1. **Keep the `::uuid[]` cast:** In PostgreSQL, `= ANY ((SELECT ...))` without an array cast is parsed as a row-returning subquery (`uuid = uuid[]` error). Adding `::uuid[]` guarantees both a single-evaluation `InitPlan` and an index-friendly `ScalarArrayOpExpr`.
+> 2. **Keep the composite scope FK:** Because `project_id = ANY(...)` authorizes via `scope_id`, the table MUST have `foreign key (tenant_id, project_id) references multitenancy.scopes(tenant_id, id)` (Step 3 above) so a row can never reference a scope from another tenant.
+> 3. **Nullable scopes & writes:** Unscoped rows (`project_id IS NULL`) never match `project_id = ANY(...)` and remain strictly governed by `authorized_tenant_ids(...)`. Keep `api.access_level()` / `api.has_access()` for `INSERT`, `UPDATE`, `DELETE`, and multi-scope intersection policies.
+
 #### ✏️ Scenario B: User updates ONLY THEIR OWN rows vs Managers update ALL rows
 ```sql
 create policy "documents_update" on public.documents
@@ -358,36 +382,50 @@ All authorization checks in `supabase-multitenancy` are designed for low latency
 
 ### 1. Direct Authorization Latency (`api.access_level`)
 
-Micro-benchmarking 200 sample iterations per role tier on local PostgreSQL 15.8 (v0.4.0 with groups, 4-level scope tree, and `expires_at`):
+Micro-benchmarking 200 sample iterations per role tier on local PostgreSQL 15.8 (v0.4.0 with groups, 4-level scope tree, lazy group loading, and `expires_at`):
 
 | User Tier | Access Level | p50 (Median) | p95 | Mean Latency | Throughput |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Tenant Owner** | `is_owner` bypass exit | **`0.009 ms`** | `0.011 ms` | `0.010 ms` | ~99,000 checks/sec |
-| **Outsider** | Non-member fast exit | **`0.008 ms`** | `0.009 ms` | `0.008 ms` | ~122,000 checks/sec |
-| **Manager** | Tenant-wide `all` check | **`0.016 ms`** | `0.031 ms` | `0.018 ms` | ~56,800 checks/sec |
-| **Direct Inherited (depth 3)** | `scope_ancestors` tree check | **`0.021 ms`** | `0.024 ms` | `0.022 ms` | ~45,900 checks/sec |
-| **Expired Grant** | `expires_at < now()` denied | **`0.025 ms`** | `0.030 ms` | `0.026 ms` | ~38,300 checks/sec |
-| **Group Member** | Direct scope via `groups` | **`0.027 ms`** | `0.030 ms` | `0.028 ms` | ~36,100 checks/sec |
-| **Writer** | Direct scoped `own` check | **`0.028 ms`** | `0.033 ms` | `0.028 ms` | ~35,600 checks/sec |
-| **Group + Inherited (depth 3)** | Combined group + 4-level tree | **`0.029 ms`** | `0.042 ms` | `0.031 ms` | ~32,700 checks/sec |
+| **Tenant Owner** | `is_owner` bypass exit | **`0.008 ms`** | `0.016 ms` | `0.010 ms` | ~102,000 checks/sec |
+| **Outsider** | Non-member fast exit | **`0.010 ms`** | `0.056 ms` | `0.021 ms` | ~48,800 checks/sec |
+| **Manager** | Tenant-wide `all` check | **`0.012 ms`** | `0.014 ms` | `0.013 ms` | ~78,700 checks/sec |
+| **Writer** | Direct scoped `own` check | **`0.019 ms`** | `0.023 ms` | `0.020 ms` | ~50,500 checks/sec |
+| **Direct Inherited (depth 3)** | `scope_ancestors` tree check | **`0.020 ms`** | `0.030 ms` | `0.022 ms` | ~46,300 checks/sec |
+| **Expired Grant** | `expires_at < now()` denied | **`0.020 ms`** | `0.044 ms` | `0.025 ms` | ~40,200 checks/sec |
+| **Group Member** | Direct scope via `groups` | **`0.025 ms`** | `0.037 ms` | `0.028 ms` | ~36,100 checks/sec |
+| **Group + Inherited (depth 3)** | Combined group + 4-level tree | **`0.031 ms`** | `0.036 ms` | `0.031 ms` | ~32,200 checks/sec |
 
-### 2. End-to-End Query Latency on 100,000 Rows
+### 2. End-to-End Query Latency on 100,000 Rows (Per-Row RLS)
 
 Comparison on a table with 100,000 rows indexed on `(tenant_id, project_id)`:
 
 | Query Scenario | p50 (ms) | p95 (ms) | Mean (ms) | QPS |
 | :--- | :--- | :--- | :--- | :--- |
-| **Single Row PK Lookup (No RLS)** | `0.011 ms` | `0.012 ms` | `0.011 ms` | ~90,900 QPS |
-| **Single Row PK Lookup (Manager 'all')** | `0.043 ms` | `0.049 ms` | `0.044 ms` | ~22,800 QPS |
-| **Single Row PK Lookup (Writer 'own')** | `0.051 ms` | `0.168 ms` | `0.068 ms` | ~14,600 QPS |
-| **Single Row PK Lookup (Group + Depth-3 Scope)** | `0.054 ms` | `0.070 ms` | `0.057 ms` | ~17,600 QPS |
-| **Single Row PK Lookup (Outsider Denied)** | `0.031 ms` | `0.033 ms` | `0.031 ms` | ~32,300 QPS |
-| **50-Row Filter Scan (Baseline, Direct filter)** | `0.015 ms` | `0.017 ms` | `0.015 ms` | ~66,200 QPS |
-| **50-Row Filter Scan (Manager 'all')** | `0.859 ms` | `3.270 ms` | `1.150 ms` | ~869 QPS |
-| **50-Row Filter Scan (Direct Inherited Depth-3)** | `1.040 ms` | `1.193 ms` | `1.055 ms` | ~948 QPS |
-| **50-Row Filter Scan (Group + Inherited Depth-3)** | `1.368 ms` | `1.499 ms` | `1.379 ms` | ~725 QPS |
+| **Single Row PK Lookup (No RLS)** | `0.009 ms` | `0.011 ms` | `0.010 ms` | ~105,300 QPS |
+| **Single Row PK Lookup (Manager 'all')** | `0.039 ms` | `0.046 ms` | `0.040 ms` | ~25,200 QPS |
+| **Single Row PK Lookup (Writer 'own')** | `0.042 ms` | `0.046 ms` | `0.043 ms` | ~23,500 QPS |
+| **Single Row PK Lookup (Group + Depth-3 Scope)** | `0.049 ms` | `0.054 ms` | `0.050 ms` | ~20,200 QPS |
+| **Single Row PK Lookup (Outsider Denied)** | `0.029 ms` | `0.031 ms` | `0.030 ms` | ~33,700 QPS |
+| **50-Row Filter Scan (Baseline, Direct filter)** | `0.013 ms` | `0.022 ms` | `0.014 ms` | ~70,400 QPS |
+| **50-Row Filter Scan (Manager 'all', Per-Row)** | `0.747 ms` | `0.909 ms` | `0.766 ms` | ~1,305 QPS |
+| **50-Row Filter Scan (Direct Inherited Depth-3, Per-Row)** | `0.962 ms` | `1.262 ms` | `0.983 ms` | ~1,017 QPS |
+| **50-Row Filter Scan (Group + Inherited Depth-3, Per-Row)** | `1.371 ms` | `1.642 ms` | `1.399 ms` | ~715 QPS |
 
-### 3. How to Reproduce Benchmarks Locally
+### 3. Set-Based `InitPlan` RLS vs Per-Row RLS (50-Row & 1,000-Row List Scans)
+
+Switching the `SELECT` policy to `api.authorized_tenant_ids()` + `api.authorized_scope_ids()` evaluates authorization **once per query** as a lazy PostgreSQL `InitPlan` instead of once per candidate row:
+
+| List Scenario (100,000-Row Table) | Per-Row p50 | `InitPlan` p50 | `InitPlan` p95 | Speedup |
+| :--- | :--- | :--- | :--- | :--- |
+| **50-Row Scan: Manager (`all`)** | `0.774 ms` | **`0.074 ms`** | `0.093 ms` | **10.5× faster** |
+| **50-Row Scan: Direct Inherited (depth 3)** | `0.970 ms` | **`0.102 ms`** | `0.114 ms` | **9.5× faster** |
+| **50-Row Scan: Group + Inherited (depth 3)** | `1.414 ms` | **`0.103 ms`** | `0.113 ms` | **13.7× faster** |
+| **1,000-Row Scan: Manager (`all`)** | `14.256 ms` | **`0.131 ms`** | `0.258 ms` | **108.8× faster** |
+| **1,000-Row Scan: Direct Inherited (depth 3)** | `18.818 ms` | **`0.193 ms`** | `0.205 ms` | **97.5× faster** |
+| **1,000-Row Scan: Group + Inherited (depth 3)** | `27.978 ms` | **`0.190 ms`** | `0.241 ms` | **147.3× faster** |
+| **1,000-Row Scan: Writer (`own`, leaf)** | `102.603 ms` | **`0.533 ms`** | `0.633 ms` | **192.5× faster** |
+
+### 4. How to Reproduce Benchmarks Locally
 
 Run the automated benchmark suite against your local PostgreSQL instance:
 
@@ -395,10 +433,10 @@ Run the automated benchmark suite against your local PostgreSQL instance:
 npm run benchmark
 ```
 
-> **Why is evaluation fast ($10\text{–}19\ \mu\text{s}$ per row)?**
-> 1. **Index-Covered Queries**: Role assignments and memberships are indexed with unique composite B-trees (`tenant_id`, `membership_id`, `scope_id`).
-> 2. **Short-Circuit Exits**: Owners and non-members exit immediately on the first index probe.
-> 3. **Buffer Pool Caching**: The compact RBAC catalog stays resident in PostgreSQL shared memory buffers.
+> **Why is evaluation fast?**
+> 1. **Index-Covered Queries & Lazy Group Loading**: Role assignments and memberships use unique composite B-trees (`tenant_id`, `membership_id`, `scope_id`), and users without group memberships skip the group join entirely.
+> 2. **Short-Circuit Exits & Single Tenant Probe**: Active-tenant validation and owner bypass execute in one lookup; non-members exit on the first index probe.
+> 3. **Set-Based `InitPlan` Acceleration (`PARALLEL SAFE`)**: `api.authorized_tenant_ids()` and `api.authorized_scope_ids()` take zero row columns, allowing PostgreSQL to evaluate RBAC + `scope_ancestors` + `groups` once per query (lazily skipping unused `OR` branches) for 10×–190× faster list queries.
 
 ---
 

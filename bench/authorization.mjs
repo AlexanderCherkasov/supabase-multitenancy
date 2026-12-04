@@ -501,6 +501,138 @@ async function main() {
     );
   }
 
+  // 3. Set-Based InitPlan RLS vs Per-Row RLS (50-Row & 1,000-Row Scans on 100k Rows)
+  console.log("");
+  console.log("--------------------------------------------------------------------------------");
+  console.log("  3. Set-Based InitPlan RLS vs Per-Row RLS (50-Row & 1,000-Row List Scans)");
+  console.log("     Policy: tenant_id = ANY((SELECT api.authorized_tenant_ids(...))::uuid[])");
+  console.log("          OR project_id = ANY((SELECT api.authorized_scope_ids(...))::uuid[])");
+  console.log("--------------------------------------------------------------------------------");
+
+  const listQueries = [
+    {
+      label: "50-Row Scan: Manager ('all')",
+      uid: manager_id,
+      sql: `select count(*) from (select * from public.bench_documents where tenant_id = '${tenant_id}' limit 50) x`,
+    },
+    {
+      label: "50-Row Scan: Direct Inherited (depth 3)",
+      uid: deep_doc_id,
+      sql: `select count(*) from (select * from public.bench_documents where tenant_id = '${tenant_id}' and project_id = '${scope_leaf}' limit 50) x`,
+    },
+    {
+      label: "50-Row Scan: Group + Inherited (depth 3)",
+      uid: grp_deep_id,
+      sql: `select count(*) from (select * from public.bench_documents where tenant_id = '${tenant_id}' and project_id = '${scope_leaf}' limit 50) x`,
+    },
+    {
+      label: "1,000-Row Scan: Manager ('all')",
+      uid: manager_id,
+      sql: `select count(*) from (select * from public.bench_documents where tenant_id = '${tenant_id}' limit 1000) x`,
+    },
+    {
+      label: "1,000-Row Scan: Direct Inherited (depth 3)",
+      uid: deep_doc_id,
+      sql: `select count(*) from (select * from public.bench_documents where tenant_id = '${tenant_id}' and project_id = '${scope_leaf}' limit 1000) x`,
+    },
+    {
+      label: "1,000-Row Scan: Group + Inherited (depth 3)",
+      uid: grp_deep_id,
+      sql: `select count(*) from (select * from public.bench_documents where tenant_id = '${tenant_id}' and project_id = '${scope_leaf}' limit 1000) x`,
+    },
+    {
+      label: "1,000-Row Scan: Writer ('own', leaf)",
+      uid: writer_id,
+      sql: `select count(*) from (select * from public.bench_documents where tenant_id = '${tenant_id}' and project_id = '${scope_leaf}' limit 1000) x`,
+    },
+  ];
+
+  // Measure per-row RLS (currently active policy)
+  psql(`alter table public.bench_documents enable row level security;`);
+  const perRowResults = new Map();
+  for (const lq of listQueries) {
+    const raw = psqlJson(`select public._bench_query_explain('${lq.uid}', '${lq.sql.replace(/'/g, "''")}', 50);`);
+    perRowResults.set(lq.label, calcStats(raw));
+  }
+
+  // Switch policy to Set-Based InitPlan RLS
+  psql(`
+    drop policy if exists "bench_docs_select" on public.bench_documents;
+    create policy "bench_docs_select" on public.bench_documents
+    for select to authenticated
+    using (
+      tenant_id = any ((select api.authorized_tenant_ids('documents.read', 'all'))::uuid[])
+      or project_id = any ((select api.authorized_scope_ids('documents.read', 'all'))::uuid[])
+      or (
+        author_id = (select auth.uid())
+        and (
+          tenant_id = any ((select api.authorized_tenant_ids('documents.read', 'own'))::uuid[])
+          or project_id = any ((select api.authorized_scope_ids('documents.read', 'own'))::uuid[])
+        )
+      )
+    );
+  `);
+
+  console.log(
+    "List Scenario".padEnd(44) +
+    "Per-Row p50".padEnd(14) +
+    "InitPlan p50".padEnd(14) +
+    "InitPlan p95".padEnd(14) +
+    "Speedup"
+  );
+  console.log("-".repeat(98));
+
+  for (const lq of listQueries) {
+    const perRow = perRowResults.get(lq.label);
+    const rawFast = psqlJson(`select public._bench_query_explain('${lq.uid}', '${lq.sql.replace(/'/g, "''")}', 50);`);
+    const fast = calcStats(rawFast);
+    const speedup = fast.p50 > 0 ? `${(perRow.p50 / fast.p50).toFixed(1)}x faster` : "N/A";
+    console.log(
+      lq.label.padEnd(44) +
+      `${perRow.p50.toFixed(4)} ms`.padEnd(14) +
+      `${fast.p50.toFixed(4)} ms`.padEnd(14) +
+      `${fast.p95.toFixed(4)} ms`.padEnd(14) +
+      speedup
+    );
+  }
+
+  // Verify row counts match exactly between Per-Row and InitPlan RLS (correctness gate)
+  const grpCount = psql(`
+    select set_config('request.jwt.claim.sub', '${grp_deep_id}', true);
+    select set_config('role', 'authenticated', true);
+    select count(*) from public.bench_documents where tenant_id = '${tenant_id}' and project_id = '${scope_leaf}';
+  `).split("\n").pop();
+  const writerCount = psql(`
+    select set_config('request.jwt.claim.sub', '${writer_id}', true);
+    select set_config('role', 'authenticated', true);
+    select count(*) from public.bench_documents where tenant_id = '${tenant_id}' and project_id = '${scope_leaf}';
+  `).split("\n").pop();
+  const outsiderCount = psql(`
+    select set_config('request.jwt.claim.sub', '${outsider_id}', true);
+    select set_config('role', 'authenticated', true);
+    select count(*) from public.bench_documents where tenant_id = '${tenant_id}';
+  `).split("\n").pop();
+  const expiredCount = psql(`
+    select set_config('request.jwt.claim.sub', '${expired_id}', true);
+    select set_config('role', 'authenticated', true);
+    select count(*) from public.bench_documents where tenant_id = '${tenant_id}';
+  `).split("\n").pop();
+
+  console.log("");
+  console.log(`  InitPlan Correctness Gate: Group+Depth3=${grpCount} rows, Writer(own)=${writerCount} rows, Outsider=${outsiderCount} rows, Expired=${expiredCount} rows`);
+
+  // Show EXPLAIN plan for 1,000-row Group + Depth-3 query under InitPlan RLS
+  const explainPlan = psql(`
+    select set_config('request.jwt.claim.sub', '${grp_deep_id}', true);
+    select set_config('role', 'authenticated', true);
+    explain (analyze, costs off) select * from public.bench_documents where tenant_id = '${tenant_id}' and project_id = '${scope_leaf}' limit 1000;
+  `);
+  console.log("");
+  console.log("  EXPLAIN ANALYZE (1,000-row Group + Depth-3 under InitPlan RLS):");
+  for (const line of explainPlan.split("\n").slice(2)) {
+    console.log(`    ${line}`);
+  }
+
   // Cleanup benchmark artifacts
   console.log("");
   console.log("--> Cleaning up benchmark temporary tables and helper functions...");

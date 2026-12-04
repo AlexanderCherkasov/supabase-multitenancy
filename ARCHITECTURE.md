@@ -82,11 +82,10 @@ The package is partitioned into 17 focused, maintainable migrations:
 
 ## Performance Characteristics
 
-All core security routines are declared `STABLE SECURITY DEFINER` with fixed `search_path = ''`:
-- **Execution Model**: PostgreSQL evaluates RLS predicates per candidate row returned by an index filter. Therefore, `access_level` is designed to complete in microseconds ($10\text{–}19\ \mu\text{s}$) per invocation.
-- **Index-Covered Traversal**: Composite unique B-tree indexes on `(tenant_id, membership_id, scope_id)` allow PostgreSQL to resolve `access_level` via compact index lookups without heap scans.
-- **Fast Short-Circuits**: Tenant owners (`owner_user_id = auth.uid()`) and non-members exit on the first index probe.
-- **Reproducible Suite**: The repository includes an automated benchmark runner (`npm run benchmark`) to measure exact throughput and explain plans on local PostgreSQL.
+All core security routines are declared `STABLE PARALLEL SAFE SECURITY DEFINER` with fixed `search_path = ''`:
+- **Per-Row Execution (`api.access_level` / `api.has_access`)**: Ideal for `INSERT`, `UPDATE`, `DELETE`, and primary-key lookups. Combined single-probe tenant/owner validation, lazy group loading (zero group overhead for non-group users), and index-covered B-tree lookups keep single checks at $8\text{–}31\ \mu\text{s}$.
+- **Set-Based `InitPlan` Acceleration (`api.authorized_tenant_ids` / `api.authorized_scope_ids`)**: Ideal for high-volume `SELECT` list/feed/report policies. Because these functions take zero row columns, wrapping them as `= any ((select api.authorized_scope_ids(...))::uuid[])` lets PostgreSQL evaluate RBAC + `scope_ancestors` + `groups` once per query as a lazy `InitPlan`, delivering **10×–14× speedup on 50-row lists and 100×–190× speedup on 1,000-row scans**.
+- **Reproducible Suite**: Run `npm run benchmark` to verify per-row latency, `InitPlan` speedups, correctness gates, and `EXPLAIN ANALYZE` plans on local PostgreSQL.
 
 ---
 

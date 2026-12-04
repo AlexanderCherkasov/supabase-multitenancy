@@ -160,6 +160,8 @@ When generating RLS policies, use these exact battle-tested patterns:
 > When a table allows unscoped tenant-wide rows (`project_id is null`), passing `array[project_id]` is fully supported: `api.access_level()` automatically normalizes `{NULL}` to an unscoped request (`{}`), ensuring tenant-wide managers and members access unscoped rows while project-scoped users access only their assigned scopes.
 
 #### 1. SELECT (Read Policy)
+
+**Standard (concise, ideal for small tables or multi-scope intersections):**
 ```sql
 create policy "documents_select" on public.documents
 for select to authenticated
@@ -171,6 +173,24 @@ using (
   end
 );
 ```
+
+**High-Throughput List / Feed `SELECT` (`InitPlan` — 10×–190× faster on 50–1,000+ row scans):**
+```sql
+create policy "documents_select_fast" on public.documents
+for select to authenticated
+using (
+  tenant_id = any ((select api.authorized_tenant_ids('documents.read', 'all'))::uuid[])
+  or project_id = any ((select api.authorized_scope_ids('documents.read', 'all'))::uuid[])
+  or (
+    author_id = (select auth.uid())
+    and (
+      tenant_id = any ((select api.authorized_tenant_ids('documents.read', 'own'))::uuid[])
+      or project_id = any ((select api.authorized_scope_ids('documents.read', 'own'))::uuid[])
+    )
+  )
+);
+```
+> Always keep the explicit `::uuid[]` cast around `(select api.authorized_*_ids(...))` so PostgreSQL parses it as a single-evaluation `InitPlan` returning an array rather than a row-returning subquery. Requires the Step 4 composite FK `foreign key (tenant_id, project_id) references multitenancy.scopes(tenant_id, id)` to guarantee `project_id` belongs to `tenant_id`. Keep `api.access_level()` / `api.has_access()` for `INSERT`, `UPDATE`, `DELETE`, and multi-scope intersections.
 
 #### 2. INSERT (Create Policy)
 ```sql
