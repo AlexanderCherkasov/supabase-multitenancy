@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Reproducible RLS Authorization & Overhead Benchmark (v0.4.0)
+ * Reproducible RLS Authorization & Overhead Benchmark (v0.4.1)
  *
  * Runs micro-benchmarks and scaled 100k-row dataset queries against local PostgreSQL
  * to measure exact authorization evaluation latency across direct grants, groups,
@@ -57,7 +57,7 @@ function calcStats(samples) {
 
 async function main() {
   console.log("================================================================================");
-  console.log("  SUPABASE-MULTITENANCY v0.4.0: REPRODUCIBLE RLS & AUTHORIZATION BENCHMARK");
+  console.log("  SUPABASE-MULTITENANCY v0.4.1: REPRODUCIBLE RLS & AUTHORIZATION BENCHMARK");
   console.log("================================================================================");
 
   const pgVersion = psql("select version();").split("\n")[0];

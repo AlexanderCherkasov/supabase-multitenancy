@@ -1,5 +1,5 @@
 -- Generated release artifact. Do not edit; edit sql/migrations instead.
--- supabase-multitenancy v0.4.0
+-- supabase-multitenancy v0.4.1
 
 -- BEGIN 001_base.sql
 -- 001_base.sql
@@ -650,7 +650,7 @@ create trigger trg_audit_no_update
 
 -- BEGIN 006_authorize.sql
 -- 006_authorize.sql
--- supabase-multitenancy v0.4.0 — Authorization helpers, set-based InitPlan accelerators, and internal RLS lockdown
+-- supabase-multitenancy v0.4.1 — Authorization helpers, set-based InitPlan accelerators, and internal RLS lockdown
 -- Purpose: Resolve a user's effective permission level across direct & group grants,
 --          hierarchical scopes (scope_ancestors), and time-bound expirations (expires_at).
 -- Dependencies: 002_identities, 003_rbac, 004_invitations, 005_audit
@@ -3617,7 +3617,7 @@ grant execute on function multitenancy.admin(uuid, text, jsonb) to authenticated
 
 -- BEGIN 017_api_boundary.sql
 -- 017_api_boundary.sql
--- supabase-multitenancy v0.4.0 — API Boundary, schema lockdown & wrappers
+-- supabase-multitenancy v0.4.1 — API Boundary, schema lockdown & wrappers
 -- Purpose: Expose public `api` routines and strictly lock down internal `multitenancy` schema.
 -- Dependencies: 001_base through 016_admin_router
 
@@ -3907,7 +3907,7 @@ to authenticated;
 -- ============================================================================
 
 update multitenancy.package_meta
-set version = '0.4.0',
+set version = '0.4.1',
     installed_at = now()
 where id = 1;
 -- END 017_api_boundary.sql

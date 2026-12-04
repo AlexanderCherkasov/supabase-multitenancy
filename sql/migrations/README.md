@@ -1,6 +1,6 @@
 # Package migrations
 
-Migrations are applied in numeric order and form the version 0.4.0 fresh
+Migrations are applied in numeric order and form the version 0.4.1 fresh
 baseline with precision scoped RBAC (groups/teams, hierarchical scopes,
 time-bound grants, and strictly scoped context discovery).
 
@@ -20,7 +20,7 @@ time-bound grants, and strictly scoped context discovery).
 14. Scoped invitation lifecycle administration (`014_admin_invitation.sql`)
 15. Group / team lifecycle, member anti-escalation, and group grants (`015_admin_group.sql`)
 16. Central admin router & grant validation (`016_admin_router.sql`)
-17. `api` boundary wrappers, schema lockdown, and package version `0.4.0` (`017_api_boundary.sql`)
+17. `api` boundary wrappers, schema lockdown, and package version `0.4.1` (`017_api_boundary.sql`)
 
 `sql/install.sql` (and `supabase/migrations/20260101000000_install.sql`) are
 generated from these files via `npm run build:sql`. Package tables and

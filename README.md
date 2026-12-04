@@ -382,7 +382,7 @@ All authorization checks in `supabase-multitenancy` are designed for low latency
 
 ### 1. Direct Authorization Latency (`api.access_level`)
 
-Micro-benchmarking 200 sample iterations per role tier on local PostgreSQL 15.8 (v0.4.0 with groups, 4-level scope tree, lazy group loading, and `expires_at`):
+Micro-benchmarking 200 sample iterations per role tier on local PostgreSQL 15.8 (v0.4.1 with groups, 4-level scope tree, lazy group loading, `InitPlan` accelerators, and `expires_at`):
 
 | User Tier | Access Level | p50 (Median) | p95 | Mean Latency | Throughput |
 | :--- | :--- | :--- | :--- | :--- | :--- |

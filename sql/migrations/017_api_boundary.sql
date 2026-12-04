@@ -1,5 +1,5 @@
 -- 017_api_boundary.sql
--- supabase-multitenancy v0.4.0 — API Boundary, schema lockdown & wrappers
+-- supabase-multitenancy v0.4.1 — API Boundary, schema lockdown & wrappers
 -- Purpose: Expose public `api` routines and strictly lock down internal `multitenancy` schema.
 -- Dependencies: 001_base through 016_admin_router
 
@@ -289,6 +289,6 @@ to authenticated;
 -- ============================================================================
 
 update multitenancy.package_meta
-set version = '0.4.0',
+set version = '0.4.1',
     installed_at = now()
 where id = 1;

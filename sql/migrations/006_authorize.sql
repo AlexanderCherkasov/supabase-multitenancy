@@ -1,5 +1,5 @@
 -- 006_authorize.sql
--- supabase-multitenancy v0.4.0 — Authorization helpers, set-based InitPlan accelerators, and internal RLS lockdown
+-- supabase-multitenancy v0.4.1 — Authorization helpers, set-based InitPlan accelerators, and internal RLS lockdown
 -- Purpose: Resolve a user's effective permission level across direct & group grants,
 --          hierarchical scopes (scope_ancestors), and time-bound expirations (expires_at).
 -- Dependencies: 002_identities, 003_rbac, 004_invitations, 005_audit

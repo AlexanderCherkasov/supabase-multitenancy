@@ -76,7 +76,7 @@ The package is partitioned into 17 focused, maintainable migrations:
 14. **`014_admin_invitation.sql`**: Scoped invitation generation, resending, and revocation handlers.
 15. **`015_admin_group.sql`**: Group/team lifecycle, member assignment with full group-grant anti-escalation, and group grants.
 16. **`016_admin_router.sql`**: Grant reference/expiration validation (`validate_grants`) and central `multitenancy.admin` dispatcher.
-17. **`017_api_boundary.sql`**: Public `api` schema, safe SQL wrappers (`access_level`, `access_level_any`, `has_access`, `has_access_any`, etc.), schema permission lockdown, and version stamp (`0.4.0`).
+17. **`017_api_boundary.sql`**: Public `api` schema, safe SQL wrappers (`access_level`, `access_level_any`, `has_access`, `has_access_any`, `authorized_tenant_ids`, `authorized_scope_ids`, etc.), schema permission lockdown, and version stamp (`0.4.1`).
 
 ---
 
@@ -91,7 +91,7 @@ All core security routines are declared `STABLE PARALLEL SAFE SECURITY DEFINER` 
 
 ## Versioning
 
-The ordered source migrations are combined into `sql/install.sql` as the v0.4.0 fresh baseline. Consumers vendor that SQL into a normal Supabase migration and own its migration history.
+The ordered source migrations are combined into `sql/install.sql` as the v0.4.1 fresh baseline. Consumers vendor that SQL into a normal Supabase migration and own its migration history.
 
 ## SDK boundary
 
