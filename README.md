@@ -358,14 +358,18 @@ All authorization checks in `supabase-multitenancy` are designed for low latency
 
 ### 1. Direct Authorization Latency (`api.access_level`)
 
-Micro-benchmarking 200 sample iterations per role tier on local PostgreSQL 15:
+Micro-benchmarking 200 sample iterations per role tier on local PostgreSQL 15.8 (v0.4.0 with groups, 4-level scope tree, and `expires_at`):
 
 | User Tier | Access Level | p50 (Median) | p95 | Mean Latency | Throughput |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Tenant Owner** | `is_owner` bypass exit | **`0.010 ms`** | `0.012 ms` | `0.010 ms` | ~100,000 checks/sec |
-| **Outsider** | Non-member fast exit | **`0.009 ms`** | `0.011 ms` | `0.010 ms` | ~103,000 checks/sec |
-| **Manager** | Tenant-wide `all` check | **`0.014 ms`** | `0.018 ms` | `0.014 ms` | ~70,000 checks/sec |
-| **Writer** | Scoped `own` check | **`0.018 ms`** | `0.024 ms` | `0.019 ms` | ~53,000 checks/sec |
+| **Tenant Owner** | `is_owner` bypass exit | **`0.009 ms`** | `0.011 ms` | `0.010 ms` | ~99,000 checks/sec |
+| **Outsider** | Non-member fast exit | **`0.008 ms`** | `0.009 ms` | `0.008 ms` | ~122,000 checks/sec |
+| **Manager** | Tenant-wide `all` check | **`0.016 ms`** | `0.031 ms` | `0.018 ms` | ~56,800 checks/sec |
+| **Direct Inherited (depth 3)** | `scope_ancestors` tree check | **`0.021 ms`** | `0.024 ms` | `0.022 ms` | ~45,900 checks/sec |
+| **Expired Grant** | `expires_at < now()` denied | **`0.025 ms`** | `0.030 ms` | `0.026 ms` | ~38,300 checks/sec |
+| **Group Member** | Direct scope via `groups` | **`0.027 ms`** | `0.030 ms` | `0.028 ms` | ~36,100 checks/sec |
+| **Writer** | Direct scoped `own` check | **`0.028 ms`** | `0.033 ms` | `0.028 ms` | ~35,600 checks/sec |
+| **Group + Inherited (depth 3)** | Combined group + 4-level tree | **`0.029 ms`** | `0.042 ms` | `0.031 ms` | ~32,700 checks/sec |
 
 ### 2. End-to-End Query Latency on 100,000 Rows
 
@@ -373,12 +377,15 @@ Comparison on a table with 100,000 rows indexed on `(tenant_id, project_id)`:
 
 | Query Scenario | p50 (ms) | p95 (ms) | Mean (ms) | QPS |
 | :--- | :--- | :--- | :--- | :--- |
-| **Single Row PK Lookup (No RLS)** | `0.010 ms` | `0.012 ms` | `0.011 ms` | ~92,000 QPS |
-| **Single Row PK Lookup (Manager 'all')** | `0.045 ms` | `0.053 ms` | `0.045 ms` | ~22,000 QPS |
-| **Single Row PK Lookup (Writer 'own')** | `0.042 ms` | `0.067 ms` | `0.047 ms` | ~21,000 QPS |
-| **Single Row PK Lookup (Outsider Denied)** | `0.029 ms` | `0.037 ms` | `0.030 ms` | ~33,000 QPS |
-| **50-Row Filter Scan (Baseline, Direct filter)** | `0.013 ms` | `0.015 ms` | `0.014 ms` | ~74,000 QPS |
-| **50-Row Filter Scan (Supabase-MT Manager)** | `0.776 ms` | `0.884 ms` | `0.793 ms` | ~1,260 QPS |
+| **Single Row PK Lookup (No RLS)** | `0.011 ms` | `0.012 ms` | `0.011 ms` | ~90,900 QPS |
+| **Single Row PK Lookup (Manager 'all')** | `0.043 ms` | `0.049 ms` | `0.044 ms` | ~22,800 QPS |
+| **Single Row PK Lookup (Writer 'own')** | `0.051 ms` | `0.168 ms` | `0.068 ms` | ~14,600 QPS |
+| **Single Row PK Lookup (Group + Depth-3 Scope)** | `0.054 ms` | `0.070 ms` | `0.057 ms` | ~17,600 QPS |
+| **Single Row PK Lookup (Outsider Denied)** | `0.031 ms` | `0.033 ms` | `0.031 ms` | ~32,300 QPS |
+| **50-Row Filter Scan (Baseline, Direct filter)** | `0.015 ms` | `0.017 ms` | `0.015 ms` | ~66,200 QPS |
+| **50-Row Filter Scan (Manager 'all')** | `0.859 ms` | `3.270 ms` | `1.150 ms` | ~869 QPS |
+| **50-Row Filter Scan (Direct Inherited Depth-3)** | `1.040 ms` | `1.193 ms` | `1.055 ms` | ~948 QPS |
+| **50-Row Filter Scan (Group + Inherited Depth-3)** | `1.368 ms` | `1.499 ms` | `1.379 ms` | ~725 QPS |
 
 ### 3. How to Reproduce Benchmarks Locally
 

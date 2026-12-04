@@ -369,5 +369,167 @@ if (!url || !anonKey || !dbUrl) {
       assert.equal(denied.code, "28000");
       assert.match(denied.message, /TOKEN_REVOKED/);
     });
+
+    await t.test("v0.4.0 precision scoped RBAC: isolated doctors, groups, scope hierarchy, anti-escalation, and expires_at", async () => {
+      const clinicOwner = await createUser("clinic-owner");
+      const doc1 = await createUser("clinic-doc1");
+      const doc2 = await createUser("clinic-doc2");
+      const sharedRbt = await createUser("clinic-rbt");
+      const parallelInvitee = await createUser("clinic-rbt2");
+      const teamMember = await createUser("clinic-teammate");
+      const groupAdmin = await createUser("clinic-group-admin");
+      const tempSub = await createUser("clinic-temp-sub");
+
+      const clinic = await rpc<{ tenant_id: string }>(clinicOwner.client, "create_tenant", {
+        p_slug: `clinic-${runId.slice(0, 8)}`,
+        p_name: "Precision Clinic",
+      });
+      const cid = clinic.tenant_id;
+
+      // Hierarchy: Dept North -> Patient A -> Assignment A1; Dept South -> Patient D
+      const deptN = await rpc<{ id: string }>(clinicOwner.client, "admin", {
+        p_tenant_id: cid, p_command: "scope.create",
+        p_payload: { kind: "dept", key: "north", name: "Dept North" },
+      });
+      const deptS = await rpc<{ id: string }>(clinicOwner.client, "admin", {
+        p_tenant_id: cid, p_command: "scope.create",
+        p_payload: { kind: "dept", key: "south", name: "Dept South" },
+      });
+      const patA = await rpc<{ id: string }>(clinicOwner.client, "admin", {
+        p_tenant_id: cid, p_command: "scope.create",
+        p_payload: { kind: "patient", key: "pat-a", name: "Patient A", parent_scope_id: deptN.id },
+      });
+      const assignA1 = await rpc<{ id: string }>(clinicOwner.client, "admin", {
+        p_tenant_id: cid, p_command: "scope.create",
+        p_payload: { kind: "assignment", key: "assign-a1", name: "Assignment A1", parent_scope_id: patA.id },
+      });
+      const patD = await rpc<{ id: string }>(clinicOwner.client, "admin", {
+        p_tenant_id: cid, p_command: "scope.create",
+        p_payload: { kind: "patient", key: "pat-d", name: "Patient D", parent_scope_id: deptS.id },
+      });
+
+      // Onboard Doc1 (Patient A), Doc2 (Patient D), Shared RBT (Patient D initially), Team Member, Group Admin, Temp Sub
+      const inviteAccept = async (target: User, grants: Array<Record<string, unknown>>) => {
+        const inv = await rpc<{ token: string }>(clinicOwner.client, "admin", {
+          p_tenant_id: cid, p_command: "invitation.create",
+          p_payload: { email: target.email, grants },
+        });
+        return rpc<{ membership_id: string }>(target.client, "accept_invitation", { p_token: inv.token });
+      };
+
+      await inviteAccept(doc1, [{ role_key: "e2e_scoped_clinician", scope_id: patA.id }]);
+      await inviteAccept(doc2, [{ role_key: "e2e_scoped_clinician", scope_id: patD.id }]);
+      const rbtMembership = await inviteAccept(sharedRbt, [{ role_key: "e2e_writer", scope_id: patD.id }]);
+      const teamMembership = await inviteAccept(teamMember, []);
+      await inviteAccept(groupAdmin, [{ role_key: "e2e_group_admin", scope_id: null }]);
+      await inviteAccept(tempSub, [{
+        role_key: "e2e_writer",
+        scope_id: patA.id,
+        expires_at: new Date(Date.now() - 60_000).toISOString(),
+      }]);
+
+      // 1. Strict context(scopes) isolation: Doc1 sees ONLY Patient A + Assignment A1 (NEVER Patient D / Dept South)
+      const doc1Scopes = await rpc<Array<{ id: string; key: string }>>(doc1.client, "context", {
+        p_tenant_id: cid, p_section: "scopes", p_limit: 50,
+      });
+      const doc1ScopeIds = doc1Scopes.map((s) => s.id).sort();
+      assert.deepEqual(doc1ScopeIds, [patA.id, assignA1.id].sort(), "Doctor 1 sees ONLY Patient A and child Assignment A1");
+      assert.ok(!doc1ScopeIds.includes(patD.id), "Doctor 1 never sees Doctor 2 Patient D");
+
+      // 2. Atomic scoped member.add_grant preserves RBT's grant in Doctor 2's Patient D
+      await rpc(doc1.client, "admin", {
+        p_tenant_id: cid, p_command: "member.add_grant",
+        p_payload: { membership_id: rbtMembership.membership_id, role_key: "e2e_writer", scope_id: patA.id },
+      });
+      assert.equal(await rpc<{ allowed: boolean }>(sharedRbt.client, "can", {
+        p_tenant_id: cid, p_permission: "documents.read", p_scope_ids: [patA.id],
+      }).then((r) => r.allowed), true);
+      assert.equal(await rpc<{ allowed: boolean }>(sharedRbt.client, "can", {
+        p_tenant_id: cid, p_permission: "documents.read", p_scope_ids: [patD.id],
+      }).then((r) => r.allowed), true, "Doctor 1 add_grant did NOT wipe RBT's grant in Doctor 2 Patient D");
+
+      // 3. Strict context(members) grant-scrubbing: Doc1 sees RBT's grant on Patient A, NEVER sees RBT's grant on Patient D
+      const doc1Members = await rpc<Array<{ id: string; grants: Array<{ scope_id: string | null }> }>>(doc1.client, "context", {
+        p_tenant_id: cid, p_section: "members", p_limit: 50,
+      });
+      const rbtFromDoc1 = doc1Members.find((m) => m.id === rbtMembership.membership_id);
+      assert.ok(rbtFromDoc1, "Doctor 1 sees RBT because they share Patient A");
+      assert.ok(!rbtFromDoc1.grants.some((g) => g.scope_id === patD.id), "RBT's Patient D grant is scrubbed from Doctor 1 view");
+      assert.ok(!doc1Members.some((m) => m.grants.some((g) => g.scope_id === patD.id)), "No Patient D scope_id leaks in members list");
+
+      // 4. Parallel scoped invitations from Doc1 & Doc2 to the SAME email without 23505 collision
+      const inv1 = await rpc<{ invitation_id: string; token: string }>(doc1.client, "admin", {
+        p_tenant_id: cid, p_command: "invitation.create",
+        p_payload: { email: parallelInvitee.email, grants: [{ role_key: "e2e_writer", scope_id: patA.id }] },
+      });
+      const inv2 = await rpc<{ invitation_id: string; token: string }>(doc2.client, "admin", {
+        p_tenant_id: cid, p_command: "invitation.create",
+        p_payload: { email: parallelInvitee.email, grants: [{ role_key: "e2e_writer", scope_id: patD.id }] },
+      });
+      // Doc1 cannot revoke Doc2's invitation
+      const revokeForeign = await rpcFailure(doc1.client, "admin", {
+        p_tenant_id: cid, p_command: "invitation.revoke",
+        p_payload: { invitation_id: inv2.invitation_id },
+      });
+      assert.equal(revokeForeign.code, "42501");
+      // Invitee accepts both -> holds both Patient A and Patient D
+      await rpc(parallelInvitee.client, "accept_invitation", { p_token: inv1.token });
+      await rpc(parallelInvitee.client, "accept_invitation", { p_token: inv2.token });
+      assert.equal(await rpc<{ allowed: boolean }>(parallelInvitee.client, "can", {
+        p_tenant_id: cid, p_permission: "documents.read", p_scope_ids: [assignA1.id],
+      }).then((r) => r.allowed), true, "Invitee inherits Patient A -> Assignment A1");
+      assert.equal(await rpc<{ allowed: boolean }>(parallelInvitee.client, "can", {
+        p_tenant_id: cid, p_permission: "documents.read", p_scope_ids: [patD.id],
+      }).then((r) => r.allowed), true);
+
+      // 5. Groups / Teams + Anti-escalation on group.add_member
+      const teamNorth = await rpc<{ id: string }>(clinicOwner.client, "admin", {
+        p_tenant_id: cid, p_command: "group.create",
+        p_payload: { key: "team-north", name: "Team North" },
+      });
+      await rpc(clinicOwner.client, "admin", {
+        p_tenant_id: cid, p_command: "group.add_grant",
+        p_payload: { group_id: teamNorth.id, role_key: "e2e_writer", scope_id: deptN.id },
+      });
+      // Delegated groupAdmin lacks Dept North permissions -> group.add_member MUST raise ROLE_ESCALATION
+      const groupEsc = await rpcFailure(groupAdmin.client, "admin", {
+        p_tenant_id: cid, p_command: "group.add_member",
+        p_payload: { group_id: teamNorth.id, membership_id: teamMembership.membership_id },
+      });
+      assert.equal(groupEsc.code, "42501");
+      assert.match(groupEsc.message, /ROLE_ESCALATION/);
+
+      // Owner adds teamMember -> inherits Dept North -> Patient A -> Assignment A1
+      await rpc(clinicOwner.client, "admin", {
+        p_tenant_id: cid, p_command: "group.add_member",
+        p_payload: { group_id: teamNorth.id, membership_id: teamMembership.membership_id },
+      });
+      const teamInsertA1 = await teamMember.client.from("documents").insert({
+        tenant_id: cid, project_id: assignA1.id, author_id: teamMember.id, title: "Team A1 doc", body: "ok",
+      }).select("id").single();
+      assert.ifError(teamInsertA1.error);
+      const teamInsertD = await teamMember.client.from("documents").insert({
+        tenant_id: cid, project_id: patD.id, author_id: teamMember.id, title: "Forbidden D", body: "no",
+      });
+      assert.ok(teamInsertD.error, "Team North member cannot write into Patient D");
+
+      // 6. Dual-parent guard + cycle protection on scope.move
+      const foreignMove = await rpcFailure(doc1.client, "admin", {
+        p_tenant_id: cid, p_command: "scope.move",
+        p_payload: { scope_id: patD.id, parent_scope_id: patA.id },
+      });
+      assert.equal(foreignMove.code, "42501");
+      const cycleMove = await rpcFailure(clinicOwner.client, "admin", {
+        p_tenant_id: cid, p_command: "scope.move",
+        p_payload: { scope_id: deptN.id, parent_scope_id: assignA1.id },
+      });
+      assert.match(cycleMove.message, /SCOPE_CYCLE/);
+
+      // 7. Expired grant denied on live RLS
+      const expiredInsert = await tempSub.client.from("documents").insert({
+        tenant_id: cid, project_id: patA.id, author_id: tempSub.id, title: "Expired", body: "no",
+      });
+      assert.ok(expiredInsert.error, "Expired grant cannot insert into Patient A");
+    });
   });
 }

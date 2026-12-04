@@ -5,6 +5,7 @@ from .types import (
     AuditEvent,
     ContextSection,
     Grant,
+    Group,
     InvitationPreview,
     InvitationSummary,
     Membership,
@@ -39,6 +40,7 @@ class MultitenancyClient:
         self.permissions = PermissionsApi(self)
         self.roles = RolesApi(self)
         self.scopes = ScopesApi(self)
+        self.groups = GroupsApi(self)
         self.members = MembersApi(self)
         self.invitations = InvitationsApi(self)
         self.audit = AuditApi(self)
@@ -82,12 +84,16 @@ class MultitenancyClient:
         return {"items": result["items"], "next_cursor": result.get("next_cursor", result.get("nextCursor"))}
 
     @staticmethod
-    def _validate_grants(grants: List[Grant]) -> None:
+    def _validate_grant(grant: Grant) -> None:
+        has_role_id = isinstance(grant.get("role_id"), str) and bool(grant.get("role_id"))
+        has_role_key = isinstance(grant.get("role_key"), str) and bool(grant.get("role_key"))
+        if has_role_id == has_role_key:
+            raise ValueError("Each grant must specify exactly one of role_id or role_key")
+
+    @classmethod
+    def _validate_grants(cls, grants: List[Grant]) -> None:
         for grant in grants:
-            has_role_id = isinstance(grant.get("role_id"), str) and bool(grant.get("role_id"))
-            has_role_key = isinstance(grant.get("role_key"), str) and bool(grant.get("role_key"))
-            if has_role_id == has_role_key:
-                raise ValueError("Each grant must specify exactly one of role_id or role_key")
+            cls._validate_grant(grant)
 
     def admin(self, tenant_id: str, command: str, payload: Dict[str, Any]) -> Any:
         if command.startswith("role."):
@@ -147,13 +153,55 @@ class ScopesApi:
         return cast(List[Scope], self._client.context(tenant_id, "scopes", limit=limit))
     def list_page(self, tenant_id: str, *, cursor: Optional[str] = None, limit: int = 50) -> Page:
         return self._client.context_page(tenant_id, "scopes", cursor=cursor, limit=limit)
-    def create(self, tenant_id: str, *, kind: str, key: str, name: str, metadata: Optional[Dict[str, Any]] = None) -> Scope:
-        return cast(Scope, self._client.admin(tenant_id, "scope.create", {"kind": kind, "key": key, "name": name, "metadata": metadata or {}}))
+    def create(
+        self,
+        tenant_id: str,
+        *,
+        kind: str,
+        key: str,
+        name: str,
+        parent_scope_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> Scope:
+        payload: Dict[str, Any] = {"kind": kind, "key": key, "name": name, "metadata": metadata or {}}
+        if parent_scope_id is not None:
+            payload["parent_scope_id"] = parent_scope_id
+        return cast(Scope, self._client.admin(tenant_id, "scope.create", payload))
     def update(self, tenant_id: str, scope_id: str, *, name: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None) -> Scope:
         payload = {key: value for key, value in {"scope_id": scope_id, "name": name, "metadata": metadata}.items() if value is not None}
         return cast(Scope, self._client.admin(tenant_id, "scope.update", payload))
+    def move(self, tenant_id: str, scope_id: str, parent_scope_id: Optional[str]) -> Scope:
+        return cast(Scope, self._client.admin(tenant_id, "scope.move", {"scope_id": scope_id, "parent_scope_id": parent_scope_id}))
     def remove(self, tenant_id: str, scope_id: str) -> Dict[str, bool]:
         return cast(Dict[str, bool], self._client.admin(tenant_id, "scope.delete", {"scope_id": scope_id}))
+
+
+class GroupsApi:
+    def __init__(self, client: MultitenancyClient): self._client = client
+    def list(self, tenant_id: str, *, limit: int = 50) -> List[Group]:
+        return cast(List[Group], self._client.context(tenant_id, "groups", limit=limit))
+    def list_page(self, tenant_id: str, *, cursor: Optional[str] = None, limit: int = 50) -> Page:
+        return self._client.context_page(tenant_id, "groups", cursor=cursor, limit=limit)
+    def create(self, tenant_id: str, *, key: str, name: str, metadata: Optional[Dict[str, Any]] = None) -> Group:
+        return cast(Group, self._client.admin(tenant_id, "group.create", {"key": key, "name": name, "metadata": metadata or {}}))
+    def update(self, tenant_id: str, group_id: str, *, name: Optional[str] = None, metadata: Optional[Dict[str, Any]] = None) -> Group:
+        payload = {key: value for key, value in {"group_id": group_id, "name": name, "metadata": metadata}.items() if value is not None}
+        return cast(Group, self._client.admin(tenant_id, "group.update", payload))
+    def remove(self, tenant_id: str, group_id: str) -> Dict[str, bool]:
+        return cast(Dict[str, bool], self._client.admin(tenant_id, "group.delete", {"group_id": group_id}))
+    def add_member(self, tenant_id: str, group_id: str, membership_id: str, *, expires_at: Optional[str] = None) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {"group_id": group_id, "membership_id": membership_id}
+        if expires_at is not None:
+            payload["expires_at"] = expires_at
+        return cast(Dict[str, Any], self._client.admin(tenant_id, "group.add_member", payload))
+    def remove_member(self, tenant_id: str, group_id: str, membership_id: str) -> Dict[str, Any]:
+        return cast(Dict[str, Any], self._client.admin(tenant_id, "group.remove_member", {"group_id": group_id, "membership_id": membership_id}))
+    def add_grant(self, tenant_id: str, group_id: str, grant: Grant) -> Dict[str, Any]:
+        self._client._validate_grant(grant)
+        return cast(Dict[str, Any], self._client.admin(tenant_id, "group.add_grant", {"group_id": group_id, **grant}))
+    def remove_grant(self, tenant_id: str, group_id: str, grant: Grant) -> Dict[str, Any]:
+        self._client._validate_grant(grant)
+        return cast(Dict[str, Any], self._client.admin(tenant_id, "group.remove_grant", {"group_id": group_id, **grant}))
 
 
 class MembersApi:
@@ -165,6 +213,12 @@ class MembersApi:
     def set_grants(self, tenant_id: str, membership_id: str, grants: List[Grant]) -> Dict[str, Any]:
         self._client._validate_grants(grants)
         return cast(Dict[str, Any], self._client.admin(tenant_id, "member.set_grants", {"membership_id": membership_id, "grants": grants}))
+    def add_grant(self, tenant_id: str, membership_id: str, grant: Grant) -> Dict[str, Any]:
+        self._client._validate_grant(grant)
+        return cast(Dict[str, Any], self._client.admin(tenant_id, "member.add_grant", {"membership_id": membership_id, **grant}))
+    def remove_grant(self, tenant_id: str, membership_id: str, grant: Grant) -> Dict[str, Any]:
+        self._client._validate_grant(grant)
+        return cast(Dict[str, Any], self._client.admin(tenant_id, "member.remove_grant", {"membership_id": membership_id, **grant}))
     def suspend(self, tenant_id: str, membership_id: str) -> Dict[str, Any]:
         return cast(Dict[str, Any], self._client.admin(tenant_id, "member.suspend", {"membership_id": membership_id}))
     def reactivate(self, tenant_id: str, membership_id: str) -> Dict[str, Any]:

@@ -7,6 +7,7 @@ import type {
   ContextSection,
   Page,
   Grant,
+  Group,
   InvitationPreview,
   InvitationSummary,
   Membership,
@@ -74,13 +75,17 @@ export function createMultitenancyClient<AppPermission extends string = string>(
     return { items: page.items as ContextItem<S>[], nextCursor: page.nextCursor ?? page.next_cursor ?? null };
   }
 
+  function validateGrant(grant: Grant): void {
+    const hasRoleId = typeof grant.role_id === "string" && grant.role_id.length > 0;
+    const hasRoleKey = typeof grant.role_key === "string" && grant.role_key.length > 0;
+    if (hasRoleId === hasRoleKey) {
+      throw new TypeError("Each grant must specify exactly one of role_id or role_key");
+    }
+  }
+
   function validateGrants(grants: Grant[]): void {
     for (const grant of grants) {
-      const hasRoleId = typeof grant.role_id === "string" && grant.role_id.length > 0;
-      const hasRoleKey = typeof grant.role_key === "string" && grant.role_key.length > 0;
-      if (hasRoleId === hasRoleKey) {
-        throw new TypeError("Each grant must specify exactly one of role_id or role_key");
-      }
+      validateGrant(grant);
     }
   }
 
@@ -143,14 +148,64 @@ export function createMultitenancyClient<AppPermission extends string = string>(
       async listPage(tenantId: string, cursor?: string | null, limit?: number) {
         return contextPage(tenantId, "scopes", cursor, limit);
       },
-      async create(tenantId: string, input: { kind: string; key: string; name: string; metadata?: Record<string, unknown> }): Promise<Scope> {
+      async create(
+        tenantId: string,
+        input: { kind: string; key: string; name: string; parent_scope_id?: string | null; metadata?: Record<string, unknown> }
+      ): Promise<Scope> {
         return admin(tenantId, { command: "scope.create", payload: input });
       },
       async update(tenantId: string, scopeId: string, patch: { name?: string; metadata?: Record<string, unknown> }): Promise<Scope> {
         return admin(tenantId, { command: "scope.update", payload: { scope_id: scopeId, ...patch } });
       },
+      async move(tenantId: string, scopeId: string, parentScopeId: string | null): Promise<Scope> {
+        return admin(tenantId, { command: "scope.move", payload: { scope_id: scopeId, parent_scope_id: parentScopeId } });
+      },
       async remove(tenantId: string, scopeId: string): Promise<{ deleted: boolean }> {
         return admin(tenantId, { command: "scope.delete", payload: { scope_id: scopeId } });
+      },
+    },
+
+    groups: {
+      async list(tenantId: string, options?: ContextOptions): Promise<Group[]> {
+        return context(tenantId, "groups", options);
+      },
+      async listPage(tenantId: string, cursor?: string | null, limit?: number) {
+        return contextPage(tenantId, "groups", cursor, limit);
+      },
+      async create(tenantId: string, input: { key: string; name: string; metadata?: Record<string, unknown> }): Promise<Group> {
+        return admin(tenantId, { command: "group.create", payload: input });
+      },
+      async update(tenantId: string, groupId: string, patch: { name?: string; metadata?: Record<string, unknown> }): Promise<Group> {
+        return admin(tenantId, { command: "group.update", payload: { group_id: groupId, ...patch } });
+      },
+      async remove(tenantId: string, groupId: string): Promise<{ deleted: boolean }> {
+        return admin(tenantId, { command: "group.delete", payload: { group_id: groupId } });
+      },
+      async addMember(tenantId: string, groupId: string, membershipId: string, options?: { expires_at?: string | null }) {
+        return admin<{ group_id: string; membership_id: string; expires_at: string | null }>(tenantId, {
+          command: "group.add_member",
+          payload: { group_id: groupId, membership_id: membershipId, expires_at: options?.expires_at ?? null },
+        });
+      },
+      async removeMember(tenantId: string, groupId: string, membershipId: string) {
+        return admin<{ group_id: string; membership_id: string; removed: boolean }>(tenantId, {
+          command: "group.remove_member",
+          payload: { group_id: groupId, membership_id: membershipId },
+        });
+      },
+      async addGrant(tenantId: string, groupId: string, grant: Grant) {
+        validateGrant(grant);
+        return admin<{ group_id: string; role_id: string; scope_id: string | null; expires_at: string | null }>(tenantId, {
+          command: "group.add_grant",
+          payload: { group_id: groupId, ...grant },
+        });
+      },
+      async removeGrant(tenantId: string, groupId: string, grant: Grant) {
+        validateGrant(grant);
+        return admin<{ group_id: string; role_id: string; scope_id: string | null; removed: boolean }>(tenantId, {
+          command: "group.remove_grant",
+          payload: { group_id: groupId, ...grant },
+        });
       },
     },
 
@@ -166,6 +221,20 @@ export function createMultitenancyClient<AppPermission extends string = string>(
         return admin<{ membership_id: string; grants: Grant[] }>(tenantId, {
           command: "member.set_grants",
           payload: { membership_id: membershipId, grants },
+        });
+      },
+      async addGrant(tenantId: string, membershipId: string, grant: Grant) {
+        validateGrant(grant);
+        return admin<{ membership_id: string; role_id: string; scope_id: string | null; expires_at: string | null }>(tenantId, {
+          command: "member.add_grant",
+          payload: { membership_id: membershipId, ...grant },
+        });
+      },
+      async removeGrant(tenantId: string, membershipId: string, grant: Grant) {
+        validateGrant(grant);
+        return admin<{ membership_id: string; role_id: string; scope_id: string | null; removed: boolean }>(tenantId, {
+          command: "member.remove_grant",
+          payload: { membership_id: membershipId, ...grant },
         });
       },
       async suspend(tenantId: string, membershipId: string) {

@@ -58,24 +58,25 @@ Invitation creation stores a SHA-256 token hash and returns the raw 256-bit toke
 
 ## Modular Migration Pipeline
 
-The package is partitioned into 16 focused, maintainable migrations (each under 250 lines):
+The package is partitioned into 17 focused, maintainable migrations:
 
 1. **`001_base.sql`**: Base private schema `multitenancy`, settings, and version metadata.
-2. **`002_identities.sql`**: Profiles, tenants, scopes, memberships, and auth triggers.
-3. **`003_rbac.sql`**: Permission catalog, DBA-managed role definitions, and role assignments.
-4. **`004_invitations.sql`**: Invitation records, invitation grants, and cross-tenant integrity trigger.
+2. **`002_identities.sql`**: Profiles, tenants, hierarchical scopes (`parent_scope_id` + `scope_ancestors` closure table with cycle/depth guards), memberships, groups, `group_members`, and auth triggers.
+3. **`003_rbac.sql`**: Permission catalog (including `scopes.read`, `groups.read`, `groups.manage`), DBA-managed role definitions, and direct/group time-bound (`expires_at`) role assignments.
+4. **`004_invitations.sql`**: Invitation records (scoped per-inviter uniqueness), time-bound invitation grants, and cross-tenant integrity trigger.
 5. **`005_audit.sql`**: Append-only audit trail and mutation-blocking trigger.
-6. **`006_authorize.sql`**: Access level calculation (`access_level`), evaluation (`has_access`, `authorize`), and key immutability trigger.
+6. **`006_authorize.sql`**: Hierarchy- and group-aware access level calculation (`access_level`, `access_level_any`), evaluation (`has_access`, `has_access_any`, `authorize`), and key immutability trigger.
 7. **`007_rpc_tenant.sql`**: Client self-service tenant provisioning and UI capability checker (`can`).
-8. **`008_rpc_cursor.sql`**: URL-safe Base64 token serialization and validation for keyset pagination.
-9. **`009_rpc_context.sql`**: Paginated metadata discovery (`context_page`) and active tenant context (`context`).
+8. **`008_rpc_cursor.sql`**: URL-safe Base64 token serialization and validation for keyset pagination (including `groups`).
+9. **`009_rpc_context.sql`**: Strictly scoped metadata discovery (`context_page`, `context`) preventing cross-scope leakage across `scopes`, `groups`, `members`, `invitations`, and `audit`.
 10. **`010_rpc_invitations.sql`**: Token inspection (`invitation_preview`) and atomic acceptance (`accept_invitation`).
 11. **`011_admin_tenant.sql`**: Private tenant lifecycle, naming, and ownership transfer handlers.
-12. **`012_admin_scope.sql`**: Private scope management handlers (create, update, delete).
-13. **`013_admin_member.sql`**: Member grant updates, suspension, reactivation, and removal.
-14. **`014_admin_invitation.sql`**: Invitation generation, resending, and revocation handlers.
-15. **`015_admin_router.sql`**: Grant reference validation (`validate_grants`) and central `multitenancy.admin` dispatcher.
-16. **`016_api_boundary.sql`**: Public `api` schema, safe SQL wrappers, schema permission lockdown, and version stamp.
+12. **`012_admin_scope.sql`**: Hierarchical scope management handlers (`create`, `update`, dual-parent `move`, `delete`).
+13. **`013_admin_member.sql`**: Tenant-wide `set_grants`, atomic scoped `add_grant`/`remove_grant`, suspension, reactivation, and removal.
+14. **`014_admin_invitation.sql`**: Scoped invitation generation, resending, and revocation handlers.
+15. **`015_admin_group.sql`**: Group/team lifecycle, member assignment with full group-grant anti-escalation, and group grants.
+16. **`016_admin_router.sql`**: Grant reference/expiration validation (`validate_grants`) and central `multitenancy.admin` dispatcher.
+17. **`017_api_boundary.sql`**: Public `api` schema, safe SQL wrappers (`access_level`, `access_level_any`, `has_access`, `has_access_any`, etc.), schema permission lockdown, and version stamp (`0.4.0`).
 
 ---
 
@@ -91,7 +92,7 @@ All core security routines are declared `STABLE SECURITY DEFINER` with fixed `se
 
 ## Versioning
 
-The ordered source migrations are combined into `sql/install.sql` as the v0.3 fresh baseline. Consumers vendor that SQL into a normal Supabase migration and own its migration history. This pre-production release does not provide a v0.2 upgrade path; reset disposable older installs before reinstalling.
+The ordered source migrations are combined into `sql/install.sql` as the v0.4.0 fresh baseline. Consumers vendor that SQL into a normal Supabase migration and own its migration history.
 
 ## SDK boundary
 

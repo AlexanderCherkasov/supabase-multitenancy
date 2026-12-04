@@ -2,7 +2,7 @@ from typing import Any, Dict, List, Literal, Optional, TypedDict, Union
 
 AccessLevel = Literal["own", "all"]
 MembershipStatus = Literal["active", "suspended", "removed"]
-ContextSection = Literal["self", "permissions", "scopes", "roles", "members", "invitations", "audit"]
+ContextSection = Literal["self", "permissions", "scopes", "groups", "roles", "members", "invitations", "audit"]
 
 
 class Tenant(TypedDict):
@@ -16,6 +16,7 @@ class Tenant(TypedDict):
 class Scope(TypedDict, total=False):
     id: str
     tenant_id: str
+    parent_scope_id: Optional[str]
     kind: str
     key: str
     name: str
@@ -45,14 +46,27 @@ class Role(TypedDict, total=False):
 class RoleIdGrant(TypedDict, total=False):
     role_id: str
     scope_id: Optional[str]
+    expires_at: Optional[str]
 
 
 class RoleKeyGrant(TypedDict, total=False):
     role_key: str
     scope_id: Optional[str]
+    expires_at: Optional[str]
 
 
 Grant = Union[RoleIdGrant, RoleKeyGrant]
+
+
+class Group(TypedDict, total=False):
+    id: str
+    tenant_id: str
+    key: str
+    name: str
+    metadata: Dict[str, Any]
+    created_at: str
+    member_count: int
+    grants: Optional[List[Grant]]
 
 
 class Page(TypedDict):
@@ -81,6 +95,7 @@ class InvitationSummary(TypedDict):
 class InvitationPreviewGrant(TypedDict, total=False):
     role: str
     scope_id: Optional[str]
+    expires_at: Optional[str]
 
 
 class InvitationPreview(TypedDict):

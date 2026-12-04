@@ -1,9 +1,10 @@
 #!/usr/bin/env node
 /**
- * Reproducible RLS Authorization & Overhead Benchmark
+ * Reproducible RLS Authorization & Overhead Benchmark (v0.4.0)
  *
- * Runs micro-benchmarks and scaled dataset queries against local PostgreSQL
- * to measure exact authorization evaluation latency and RLS query overhead.
+ * Runs micro-benchmarks and scaled 100k-row dataset queries against local PostgreSQL
+ * to measure exact authorization evaluation latency across direct grants, groups,
+ * hierarchical scopes (depth 3), and time-bound expirations.
  *
  * Usage:
  *   node bench/authorization.mjs
@@ -56,7 +57,7 @@ function calcStats(samples) {
 
 async function main() {
   console.log("================================================================================");
-  console.log("  SUPABASE-MULTITENANCY: REPRODUCIBLE RLS & AUTHORIZATION BENCHMARK");
+  console.log("  SUPABASE-MULTITENANCY v0.4.0: REPRODUCIBLE RLS & AUTHORIZATION BENCHMARK");
   console.log("================================================================================");
 
   const pgVersion = psql("select version();").split("\n")[0];
@@ -66,36 +67,63 @@ async function main() {
   console.log(`  Database URL:      ${DB_URL}`);
   console.log("");
 
-  console.log("--> Setting up test tenant, users, scopes, and benchmark schema...");
+  console.log("--> Setting up test tenant, users, scope tree (depth 3), groups, and benchmark schema...");
 
   const setupSql = `
   create or replace function public._bench_setup() returns jsonb language plpgsql as $$
   declare
-    v_owner_id uuid := '10000000-0000-0000-0000-000000000001'::uuid;
-    v_manager_id uuid := '10000000-0000-0000-0000-000000000002'::uuid;
-    v_writer_id uuid := '10000000-0000-0000-0000-000000000003'::uuid;
-    v_outsider_id uuid := '10000000-0000-0000-0000-000000000004'::uuid;
-    v_tenant_id uuid;
-    v_scope_id uuid;
-    v_manager_mem_id uuid;
-    v_writer_mem_id uuid;
-    v_manager_role_id uuid;
-    v_writer_role_id uuid;
+    v_owner_id      uuid := '10000000-0000-0000-0000-000000000001'::uuid;
+    v_manager_id    uuid := '10000000-0000-0000-0000-000000000002'::uuid;
+    v_writer_id     uuid := '10000000-0000-0000-0000-000000000003'::uuid;
+    v_outsider_id   uuid := '10000000-0000-0000-0000-000000000004'::uuid;
+    v_group_user_id uuid := '10000000-0000-0000-0000-000000000005'::uuid;
+    v_deep_doc_id   uuid := '10000000-0000-0000-0000-000000000006'::uuid;
+    v_grp_deep_id   uuid := '10000000-0000-0000-0000-000000000007'::uuid;
+    v_expired_id    uuid := '10000000-0000-0000-0000-000000000008'::uuid;
+    v_tenant_id     uuid;
+    v_scope_root    uuid;
+    v_scope_dept    uuid;
+    v_scope_patient uuid;
+    v_scope_leaf    uuid;
+    v_manager_mem   uuid;
+    v_writer_mem    uuid;
+    v_group_mem     uuid;
+    v_deep_doc_mem  uuid;
+    v_grp_deep_mem  uuid;
+    v_expired_mem   uuid;
+    v_group_direct  uuid;
+    v_group_root    uuid;
+    v_manager_role  uuid;
+    v_writer_role   uuid;
   begin
+    insert into multitenancy.permissions (key, origin, description) values
+      ('documents.read', 'application', 'Read documents'),
+      ('documents.update', 'application', 'Update documents'),
+      ('documents.delete', 'application', 'Delete documents')
+    on conflict (key) do update set is_deprecated = false;
+
     insert into auth.users (id, email, encrypted_password, email_confirmed_at, raw_app_meta_data, raw_user_meta_data, created_at, updated_at, role, aud)
     values
-      (v_owner_id, 'bench-owner@test.com', 'pwd', now(), '{"provider":"email"}', '{}', now(), now(), 'authenticated', 'authenticated'),
-      (v_manager_id, 'bench-manager@test.com', 'pwd', now(), '{"provider":"email"}', '{}', now(), now(), 'authenticated', 'authenticated'),
-      (v_writer_id, 'bench-writer@test.com', 'pwd', now(), '{"provider":"email"}', '{}', now(), now(), 'authenticated', 'authenticated'),
-      (v_outsider_id, 'bench-outsider@test.com', 'pwd', now(), '{"provider":"email"}', '{}', now(), now(), 'authenticated', 'authenticated')
+      (v_owner_id,      'bench-owner@test.com',      'pwd', now(), '{"provider":"email"}', '{}', now(), now(), 'authenticated', 'authenticated'),
+      (v_manager_id,    'bench-manager@test.com',    'pwd', now(), '{"provider":"email"}', '{}', now(), now(), 'authenticated', 'authenticated'),
+      (v_writer_id,     'bench-writer@test.com',     'pwd', now(), '{"provider":"email"}', '{}', now(), now(), 'authenticated', 'authenticated'),
+      (v_outsider_id,   'bench-outsider@test.com',   'pwd', now(), '{"provider":"email"}', '{}', now(), now(), 'authenticated', 'authenticated'),
+      (v_group_user_id, 'bench-group@test.com',      'pwd', now(), '{"provider":"email"}', '{}', now(), now(), 'authenticated', 'authenticated'),
+      (v_deep_doc_id,   'bench-deep-doc@test.com',   'pwd', now(), '{"provider":"email"}', '{}', now(), now(), 'authenticated', 'authenticated'),
+      (v_grp_deep_id,   'bench-group-deep@test.com', 'pwd', now(), '{"provider":"email"}', '{}', now(), now(), 'authenticated', 'authenticated'),
+      (v_expired_id,    'bench-expired@test.com',    'pwd', now(), '{"provider":"email"}', '{}', now(), now(), 'authenticated', 'authenticated')
     on conflict (id) do nothing;
 
     insert into multitenancy.profiles (user_id, display_name)
     values
-      (v_owner_id, 'Bench Owner'),
-      (v_manager_id, 'Bench Manager'),
-      (v_writer_id, 'Bench Writer'),
-      (v_outsider_id, 'Bench Outsider')
+      (v_owner_id,      'Bench Owner'),
+      (v_manager_id,    'Bench Manager'),
+      (v_writer_id,     'Bench Writer'),
+      (v_outsider_id,   'Bench Outsider'),
+      (v_group_user_id, 'Bench Group Direct'),
+      (v_deep_doc_id,   'Bench Deep Direct'),
+      (v_grp_deep_id,   'Bench Group Deep'),
+      (v_expired_id,    'Bench Expired')
     on conflict (user_id) do nothing;
 
     insert into multitenancy.tenants (slug, name, owner_user_id)
@@ -103,53 +131,110 @@ async function main() {
     on conflict (slug) do update set owner_user_id = v_owner_id
     returning id into v_tenant_id;
 
+    -- 4-level scope tree (depth 3 from root to leaf): Clinic -> Dept -> Patient -> Assignment
     insert into multitenancy.scopes (tenant_id, kind, key, name)
-    values (v_tenant_id, 'project', 'main', 'Main Project')
-    on conflict (tenant_id, kind, key) do update set name = 'Main Project'
-    returning id into v_scope_id;
+    values (v_tenant_id, 'clinic', 'main', 'Main Clinic')
+    on conflict (tenant_id, kind, key) do update set name = excluded.name
+    returning id into v_scope_root;
+
+    insert into multitenancy.scopes (tenant_id, parent_scope_id, kind, key, name)
+    values (v_tenant_id, v_scope_root, 'dept', 'north', 'Dept North')
+    on conflict (tenant_id, kind, key) do update set parent_scope_id = excluded.parent_scope_id
+    returning id into v_scope_dept;
+
+    insert into multitenancy.scopes (tenant_id, parent_scope_id, kind, key, name)
+    values (v_tenant_id, v_scope_dept, 'patient', 'pat-a', 'Patient A')
+    on conflict (tenant_id, kind, key) do update set parent_scope_id = excluded.parent_scope_id
+    returning id into v_scope_patient;
+
+    insert into multitenancy.scopes (tenant_id, parent_scope_id, kind, key, name)
+    values (v_tenant_id, v_scope_patient, 'assignment', 'assign-1', 'Assignment 1')
+    on conflict (tenant_id, kind, key) do update set parent_scope_id = excluded.parent_scope_id
+    returning id into v_scope_leaf;
 
     insert into multitenancy.memberships (tenant_id, user_id, status)
     values
-      (v_tenant_id, v_owner_id, 'active'),
-      (v_tenant_id, v_manager_id, 'active'),
-      (v_tenant_id, v_writer_id, 'active')
+      (v_tenant_id, v_owner_id,      'active'),
+      (v_tenant_id, v_manager_id,    'active'),
+      (v_tenant_id, v_writer_id,     'active'),
+      (v_tenant_id, v_group_user_id, 'active'),
+      (v_tenant_id, v_deep_doc_id,   'active'),
+      (v_tenant_id, v_grp_deep_id,   'active'),
+      (v_tenant_id, v_expired_id,    'active')
     on conflict (tenant_id, user_id) do update set status = 'active';
 
-    select id into v_manager_mem_id from multitenancy.memberships where tenant_id = v_tenant_id and user_id = v_manager_id;
-    select id into v_writer_mem_id from multitenancy.memberships where tenant_id = v_tenant_id and user_id = v_writer_id;
+    select id into v_manager_mem  from multitenancy.memberships where tenant_id = v_tenant_id and user_id = v_manager_id;
+    select id into v_writer_mem   from multitenancy.memberships where tenant_id = v_tenant_id and user_id = v_writer_id;
+    select id into v_group_mem    from multitenancy.memberships where tenant_id = v_tenant_id and user_id = v_group_user_id;
+    select id into v_deep_doc_mem from multitenancy.memberships where tenant_id = v_tenant_id and user_id = v_deep_doc_id;
+    select id into v_grp_deep_mem from multitenancy.memberships where tenant_id = v_tenant_id and user_id = v_grp_deep_id;
+    select id into v_expired_mem  from multitenancy.memberships where tenant_id = v_tenant_id and user_id = v_expired_id;
 
     insert into multitenancy.roles (key, name, description)
-    values ('bench_manager', 'Bench Manager', 'Tenant manager all permissions')
-    on conflict (key) where tenant_id is null do update set name = excluded.name;
+    values ('bench_manager', 'Bench Manager', 'All permissions')
+    on conflict (key) do update set name = excluded.name
+    returning id into v_manager_role;
 
     insert into multitenancy.roles (key, name, description)
-    values ('bench_writer', 'Bench Writer', 'Project writer scoped')
-    on conflict (key) where tenant_id is null do update set name = excluded.name;
-
-    select id into v_manager_role_id from multitenancy.roles where key = 'bench_manager' and tenant_id is null;
-    select id into v_writer_role_id from multitenancy.roles where key = 'bench_writer' and tenant_id is null;
+    values ('bench_writer', 'Bench Writer', 'Own permissions')
+    on conflict (key) do update set name = excluded.name
+    returning id into v_writer_role;
 
     insert into multitenancy.role_permissions (role_id, permission_id, access_level)
-    select v_manager_role_id, id, 'all' from multitenancy.permissions where key in ('documents.read', 'documents.update', 'documents.delete')
+    select v_manager_role, id, 'all' from multitenancy.permissions where key in ('documents.read', 'documents.update', 'documents.delete')
     on conflict (role_id, permission_id) do update set access_level = 'all';
 
     insert into multitenancy.role_permissions (role_id, permission_id, access_level)
-    select v_writer_role_id, id, 'own' from multitenancy.permissions where key in ('documents.read', 'documents.update')
+    select v_writer_role, id, 'own' from multitenancy.permissions where key in ('documents.read', 'documents.update')
     on conflict (role_id, permission_id) do update set access_level = 'own';
+
+    -- Groups
+    insert into multitenancy.groups (tenant_id, key, name)
+    values (v_tenant_id, 'bench-group-direct', 'Direct Leaf Team')
+    on conflict (tenant_id, key) do update set name = excluded.name
+    returning id into v_group_direct;
+
+    insert into multitenancy.groups (tenant_id, key, name)
+    values (v_tenant_id, 'bench-group-root', 'Clinic Root Team')
+    on conflict (tenant_id, key) do update set name = excluded.name
+    returning id into v_group_root;
+
+    insert into multitenancy.group_members (tenant_id, group_id, membership_id)
+    values
+      (v_tenant_id, v_group_direct, v_group_mem),
+      (v_tenant_id, v_group_root,   v_grp_deep_mem)
+    on conflict (group_id, membership_id) do nothing;
+
+    -- Clean and re-seed assignments for reproducibility
+    delete from multitenancy.role_assignments where tenant_id = v_tenant_id;
 
     insert into multitenancy.role_assignments (tenant_id, membership_id, role_id, scope_id)
     values
-      (v_tenant_id, v_manager_mem_id, v_manager_role_id, null),
-      (v_tenant_id, v_writer_mem_id, v_writer_role_id, v_scope_id)
-    on conflict do nothing;
+      (v_tenant_id, v_manager_mem,  v_manager_role, null),
+      (v_tenant_id, v_writer_mem,   v_writer_role,  v_scope_leaf),
+      (v_tenant_id, v_deep_doc_mem, v_manager_role, v_scope_root);
+
+    insert into multitenancy.role_assignments (tenant_id, group_id, role_id, scope_id)
+    values
+      (v_tenant_id, v_group_direct, v_manager_role, v_scope_leaf),
+      (v_tenant_id, v_group_root,   v_manager_role, v_scope_root);
+
+    insert into multitenancy.role_assignments (tenant_id, membership_id, role_id, scope_id, expires_at)
+    values
+      (v_tenant_id, v_expired_mem, v_manager_role, v_scope_leaf, now() - interval '1 hour');
 
     return jsonb_build_object(
       'tenant_id', v_tenant_id,
-      'scope_id', v_scope_id,
+      'scope_root', v_scope_root,
+      'scope_leaf', v_scope_leaf,
       'owner_id', v_owner_id,
       'manager_id', v_manager_id,
       'writer_id', v_writer_id,
-      'outsider_id', v_outsider_id
+      'outsider_id', v_outsider_id,
+      'group_user_id', v_group_user_id,
+      'deep_doc_id', v_deep_doc_id,
+      'grp_deep_id', v_grp_deep_id,
+      'expired_id', v_expired_id
     );
   end;
   $$;
@@ -157,7 +242,18 @@ async function main() {
   `;
 
   const setupInfo = psqlJson(setupSql);
-  const { tenant_id, scope_id, owner_id, manager_id, writer_id, outsider_id } = setupInfo;
+  const {
+    tenant_id,
+    scope_leaf,
+    owner_id,
+    manager_id,
+    writer_id,
+    outsider_id,
+    group_user_id,
+    deep_doc_id,
+    grp_deep_id,
+    expired_id,
+  } = setupInfo;
 
   console.log("  Setup complete. Running micro-benchmarks...");
   console.log("");
@@ -181,12 +277,10 @@ async function main() {
     perform set_config('request.jwt.claim.sub', p_uid::text, true);
     perform set_config('role', 'authenticated', true);
 
-    -- Warm-up
     for i in 1..100 loop
       res := api.access_level(p_tid, p_perm, p_scopes);
     end loop;
 
-    -- Timed sample iterations
     for i in 1..p_iters loop
       t0 := clock_timestamp();
       res := api.access_level(p_tid, p_perm, p_scopes);
@@ -201,21 +295,25 @@ async function main() {
   psql(runnerSql);
 
   const tiers = [
-    { label: "Tenant Owner (is_owner exit)", uid: owner_id, scopes: `array['${scope_id}']::uuid[]` },
-    { label: "Outsider (non-member exit)", uid: outsider_id, scopes: `array['${scope_id}']::uuid[]` },
-    { label: "Writer (scoped 'own' check)", uid: writer_id, scopes: `array['${scope_id}']::uuid[]` },
+    { label: "Tenant Owner (is_owner exit)", uid: owner_id, scopes: `array['${scope_leaf}']::uuid[]` },
+    { label: "Outsider (non-member exit)", uid: outsider_id, scopes: `array['${scope_leaf}']::uuid[]` },
     { label: "Manager (tenant-wide 'all')", uid: manager_id, scopes: `null::uuid[]` },
+    { label: "Writer (direct scoped 'own')", uid: writer_id, scopes: `array['${scope_leaf}']::uuid[]` },
+    { label: "Group Member (direct leaf 'all')", uid: group_user_id, scopes: `array['${scope_leaf}']::uuid[]` },
+    { label: "Direct Inherited (depth 3 tree)", uid: deep_doc_id, scopes: `array['${scope_leaf}']::uuid[]` },
+    { label: "Group + Inherited (depth 3 tree)", uid: grp_deep_id, scopes: `array['${scope_leaf}']::uuid[]` },
+    { label: "Expired Grant (expires_at < now)", uid: expired_id, scopes: `array['${scope_leaf}']::uuid[]` },
   ];
 
   console.log(
-    "User Tier".padEnd(35) +
-    "Access Level".padEnd(15) +
+    "User Tier".padEnd(37) +
+    "Access Level".padEnd(14) +
     "p50 (ms)".padEnd(12) +
     "p95 (ms)".padEnd(12) +
     "Mean (ms)".padEnd(12) +
     "Throughput"
   );
-  console.log("-".repeat(95));
+  console.log("-".repeat(100));
 
   for (const tier of tiers) {
     const rawTimes = psqlJson(`select public._bench_eval('${tier.uid}', '${tenant_id}', 'documents.read', ${tier.scopes}, 200);`);
@@ -228,8 +326,8 @@ async function main() {
 
     const opsSec = stats.mean > 0 ? `~${Math.round(1000 / stats.mean).toLocaleString()} checks/s` : "N/A";
     console.log(
-      tier.label.padEnd(35) +
-      accessLevel.padEnd(15) +
+      tier.label.padEnd(37) +
+      accessLevel.padEnd(14) +
       stats.p50.toFixed(4).padEnd(12) +
       stats.p95.toFixed(4).padEnd(12) +
       stats.mean.toFixed(4).padEnd(12) +
@@ -258,7 +356,7 @@ async function main() {
   insert into public.bench_documents (tenant_id, project_id, author_id, title)
   select
     '${tenant_id}'::uuid,
-    case when i % 3 = 0 then '${scope_id}'::uuid else null end,
+    case when i % 3 = 0 then '${scope_leaf}'::uuid else null end,
     case when i % 5 = 0 then '${writer_id}'::uuid else '${owner_id}'::uuid end,
     'Benchmark Document ' || i
   from generate_series(1, 100000) as i;
@@ -283,7 +381,7 @@ async function main() {
   `;
   psql(tableSetupSql);
 
-  const testTargetId = psql(`select id from public.bench_documents where author_id = '${writer_id}' and project_id = '${scope_id}' limit 1;`);
+  const testTargetId = psql(`select id from public.bench_documents where author_id = '${writer_id}' and project_id = '${scope_leaf}' limit 1;`);
 
   console.log(`  Sample document PK: ${testTargetId}`);
   console.log("");
@@ -300,12 +398,10 @@ async function main() {
     perform set_config('request.jwt.claim.sub', p_uid::text, true);
     perform set_config('role', 'authenticated', true);
 
-    -- Warm-up
     for i in 1..20 loop
       execute p_sql;
     end loop;
 
-    -- Timed iterations
     for i in 1..p_iters loop
       t0 := clock_timestamp();
       execute p_sql;
@@ -327,14 +423,20 @@ async function main() {
       rls: false,
     },
     {
-      name: "PK Lookup: Supabase-MT (Manager 'all')",
+      name: "PK Lookup: Manager (tenant-wide 'all')",
       uid: manager_id,
       sql: `select count(*) from (select * from public.bench_documents where id = '${testTargetId}') x`,
       rls: true,
     },
     {
-      name: "PK Lookup: Supabase-MT (Writer 'own')",
+      name: "PK Lookup: Writer (direct scoped 'own')",
       uid: writer_id,
+      sql: `select count(*) from (select * from public.bench_documents where id = '${testTargetId}') x`,
+      rls: true,
+    },
+    {
+      name: "PK Lookup: Group + Deep Scope (depth 3)",
+      uid: grp_deep_id,
       sql: `select count(*) from (select * from public.bench_documents where id = '${testTargetId}') x`,
       rls: true,
     },
@@ -351,21 +453,33 @@ async function main() {
       rls: false,
     },
     {
-      name: "50-Row Scan: Supabase-MT (Manager 'all')",
+      name: "50-Row Scan: Manager (tenant-wide 'all')",
       uid: manager_id,
       sql: `select count(*) from (select * from public.bench_documents where tenant_id = '${tenant_id}' limit 50) x`,
+      rls: true,
+    },
+    {
+      name: "50-Row Scan: Direct Inherited (depth 3)",
+      uid: deep_doc_id,
+      sql: `select count(*) from (select * from public.bench_documents where tenant_id = '${tenant_id}' and project_id = '${scope_leaf}' limit 50) x`,
+      rls: true,
+    },
+    {
+      name: "50-Row Scan: Group + Inherited (depth 3)",
+      uid: grp_deep_id,
+      sql: `select count(*) from (select * from public.bench_documents where tenant_id = '${tenant_id}' and project_id = '${scope_leaf}' limit 50) x`,
       rls: true,
     },
   ];
 
   console.log(
-    "Query Scenario".padEnd(45) +
+    "Query Scenario".padEnd(46) +
     "p50 (ms)".padEnd(12) +
     "p95 (ms)".padEnd(12) +
     "Mean (ms)".padEnd(12) +
     "QPS"
   );
-  console.log("-".repeat(85));
+  console.log("-".repeat(90));
 
   for (const q of queries) {
     if (!q.rls) {
@@ -379,7 +493,7 @@ async function main() {
     const qps = stats.mean > 0 ? `~${Math.round(1000 / stats.mean).toLocaleString()} QPS` : "N/A";
 
     console.log(
-      q.name.padEnd(45) +
+      q.name.padEnd(46) +
       stats.p50.toFixed(4).padEnd(12) +
       stats.p95.toFixed(4).padEnd(12) +
       stats.mean.toFixed(4).padEnd(12) +

@@ -1,6 +1,7 @@
 -- 009_rpc_context.sql
--- supabase-multitenancy v0.3.0 — Context discovery & keyset cursor pagination
--- Purpose: Keyset-paginated metadata inspection and client context queries.
+-- supabase-multitenancy v0.4.0 — Strictly scoped context discovery & keyset cursor pagination
+-- Purpose: Keyset-paginated metadata inspection with cross-scope isolation for scopes,
+--          groups, members, invitations, and audit trails.
 -- Dependencies: 006_authorize, 008_rpc_cursor
 
 -- ============================================================================
@@ -20,41 +21,119 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_uid              uuid := auth.uid();
-  v_after            jsonb;
-  v_items            jsonb;
-  v_next             text;
-  v_last             jsonb;
-  v_after_key        text;
-  v_after_kind       text;
-  v_after_id         uuid;
-  v_after_created_at timestamptz;
+  v_uid                    uuid := auth.uid();
+  v_membership_id          uuid;
+  v_is_owner               boolean := false;
+  v_can_list_all_scopes    boolean := false;
+  v_can_read_all_groups    boolean := false;
+  v_can_read_all_members   boolean := false;
+  v_can_read_own_members   boolean := false;
+  v_can_invite_tenant      boolean := false;
+  v_can_read_all_audit     boolean := false;
+  v_accessible_scopes      uuid[] := '{}'::uuid[];
+  v_member_readable_scopes uuid[] := '{}'::uuid[];
+  v_invite_scopes          uuid[] := '{}'::uuid[];
+  v_visible_member_scopes  uuid[] := '{}'::uuid[];
+  v_after                  jsonb;
+  v_items                  jsonb;
+  v_next                   text;
+  v_last                   jsonb;
+  v_after_key              text;
+  v_after_kind             text;
+  v_after_id               uuid;
+  v_after_created_at       timestamptz;
 begin
   if v_uid is null then
     raise exception 'UNAUTHENTICATED' using errcode = '28000';
   end if;
 
-  if not exists (
-    select 1 from multitenancy.memberships
-    where tenant_id = p_tenant_id and user_id = v_uid and status = 'active'
-  ) then
+  select m.id into v_membership_id
+  from multitenancy.memberships m
+  join multitenancy.tenants t on t.id = m.tenant_id
+  where m.tenant_id = p_tenant_id
+    and m.user_id = v_uid
+    and m.status = 'active'
+    and t.is_active = true;
+
+  if v_membership_id is null then
     raise exception 'FORBIDDEN' using errcode = '42501';
   end if;
+
+  select (t.owner_user_id = v_uid) into v_is_owner
+  from multitenancy.tenants t
+  where t.id = p_tenant_id;
 
   p_limit := least(greatest(coalesce(p_limit, 50), 1), 100);
 
-  if p_section not in ('permissions', 'roles', 'scopes', 'members', 'invitations', 'audit') then
+  if p_section not in ('permissions', 'roles', 'scopes', 'groups', 'members', 'invitations', 'audit') then
     raise exception 'INVALID_INPUT: unknown section %', p_section using errcode = '22P02';
   end if;
 
-  if p_section in ('members', 'invitations')
-     and not multitenancy.has_access(p_tenant_id, 'multitenancy.members.read', null, 'own') then
-    raise exception 'FORBIDDEN' using errcode = '42501';
+  if p_section in ('scopes', 'groups', 'members', 'invitations') and not v_is_owner then
+    select coalesce(array_agg(s), '{}'::uuid[]) into v_accessible_scopes
+    from multitenancy._accessible_scope_ids(p_tenant_id, v_membership_id, null) s;
   end if;
 
-  if p_section = 'audit'
-     and not multitenancy.has_access(p_tenant_id, 'multitenancy.audit.read', null, 'own') then
-    raise exception 'FORBIDDEN' using errcode = '42501';
+  if p_section = 'scopes' then
+    v_can_list_all_scopes := v_is_owner
+      or multitenancy.has_access(p_tenant_id, 'multitenancy.scopes.manage', null, 'own')
+      or multitenancy.has_access(p_tenant_id, 'multitenancy.scopes.read', null, 'all');
+  end if;
+
+  if p_section = 'groups' then
+    v_can_read_all_groups := v_is_owner
+      or multitenancy.has_access(p_tenant_id, 'multitenancy.groups.read', null, 'all')
+      or multitenancy.has_access(p_tenant_id, 'multitenancy.groups.manage', null, 'all');
+  end if;
+
+  if p_section in ('members', 'invitations') then
+    v_can_read_all_members := v_is_owner
+      or multitenancy.has_access(p_tenant_id, 'multitenancy.members.read', null, 'all');
+
+    if not v_can_read_all_members then
+      v_can_read_own_members := multitenancy.has_access(p_tenant_id, 'multitenancy.members.read', null, 'own');
+
+      select coalesce(array_agg(s), '{}'::uuid[]) into v_member_readable_scopes
+      from multitenancy._accessible_scope_ids(p_tenant_id, v_membership_id, 'multitenancy.members.read') s;
+
+      if p_section = 'invitations' then
+        v_can_invite_tenant := multitenancy.has_access(p_tenant_id, 'multitenancy.members.invite', null, 'own');
+        select coalesce(array_agg(s), '{}'::uuid[]) into v_invite_scopes
+        from multitenancy._accessible_scope_ids(p_tenant_id, v_membership_id, 'multitenancy.members.invite') s;
+      end if;
+
+      if p_section = 'members'
+         and not v_can_read_own_members
+         and cardinality(v_member_readable_scopes) = 0 then
+        raise exception 'FORBIDDEN' using errcode = '42501';
+      end if;
+
+      if p_section = 'invitations'
+         and not v_can_read_own_members
+         and not v_can_invite_tenant
+         and cardinality(v_member_readable_scopes) = 0
+         and cardinality(v_invite_scopes) = 0 then
+        raise exception 'FORBIDDEN' using errcode = '42501';
+      end if;
+
+      if v_can_read_own_members or v_can_invite_tenant then
+        select coalesce(array_agg(distinct s), '{}'::uuid[]) into v_visible_member_scopes
+        from unnest(v_accessible_scopes || v_member_readable_scopes || v_invite_scopes) s;
+      else
+        select coalesce(array_agg(distinct s), '{}'::uuid[]) into v_visible_member_scopes
+        from unnest(v_member_readable_scopes || v_invite_scopes) s;
+      end if;
+    end if;
+  end if;
+
+  if p_section = 'audit' then
+    v_can_read_all_audit := v_is_owner
+      or multitenancy.has_access(p_tenant_id, 'multitenancy.audit.read', null, 'all');
+
+    if not v_can_read_all_audit
+       and not multitenancy.has_access(p_tenant_id, 'multitenancy.audit.read', null, 'own') then
+      raise exception 'FORBIDDEN' using errcode = '42501';
+    end if;
   end if;
 
   v_after := multitenancy._cursor_decode(p_tenant_id, p_section, p_cursor);
@@ -110,11 +189,64 @@ begin
       select coalesce(jsonb_agg(to_jsonb(x) order by x.kind, x.key, x.id), '[]'::jsonb)
       into v_items
       from (
-        select id, kind, key, name
-        from multitenancy.scopes
-        where tenant_id = p_tenant_id
-          and (p_cursor is null or (kind, key, id) > (v_after_kind, v_after_key, v_after_id))
-        order by kind, key, id
+        select s.id, s.parent_scope_id, s.kind, s.key, s.name
+        from multitenancy.scopes s
+        where s.tenant_id = p_tenant_id
+          and (v_can_list_all_scopes or s.id = any(v_accessible_scopes))
+          and (p_cursor is null or (s.kind, s.key, s.id) > (v_after_kind, v_after_key, v_after_id))
+        order by s.kind, s.key, s.id
+        limit p_limit + 1
+      ) x;
+
+    when 'groups' then
+      select coalesce(jsonb_agg(to_jsonb(x) order by x.key, x.id), '[]'::jsonb)
+      into v_items
+      from (
+        select
+          g.id,
+          g.key,
+          g.name,
+          g.metadata,
+          g.created_at,
+          (
+            select count(*)::int
+            from multitenancy.group_members gm2
+            where gm2.tenant_id = p_tenant_id
+              and gm2.group_id = g.id
+              and (gm2.expires_at is null or gm2.expires_at > now())
+          ) as member_count,
+          (
+            select coalesce(
+              jsonb_agg(
+                jsonb_build_object('role_id', ra.role_id, 'scope_id', ra.scope_id, 'expires_at', ra.expires_at)
+              ),
+              '[]'::jsonb
+            )
+            from multitenancy.role_assignments ra
+            where ra.tenant_id = p_tenant_id
+              and ra.group_id = g.id
+              and (ra.expires_at is null or ra.expires_at > now())
+              and (
+                v_can_read_all_groups
+                or ra.scope_id is null
+                or ra.scope_id = any(v_accessible_scopes)
+              )
+          ) as grants
+        from multitenancy.groups g
+        where g.tenant_id = p_tenant_id
+          and (
+            v_can_read_all_groups
+            or exists (
+              select 1
+              from multitenancy.group_members gm
+              where gm.tenant_id = p_tenant_id
+                and gm.group_id = g.id
+                and gm.membership_id = v_membership_id
+                and (gm.expires_at is null or gm.expires_at > now())
+            )
+          )
+          and (p_cursor is null or (g.key, g.id) > (v_after_key, v_after_id))
+        order by g.key, g.id
         limit p_limit + 1
       ) x;
 
@@ -130,15 +262,50 @@ begin
           mem.created_at,
           (
             select coalesce(
-              jsonb_agg(jsonb_build_object('role_id', ra.role_id, 'scope_id', ra.scope_id)),
+              jsonb_agg(
+                jsonb_build_object('role_id', ra.role_id, 'scope_id', ra.scope_id, 'expires_at', ra.expires_at)
+              ),
               '[]'::jsonb
             )
             from multitenancy.role_assignments ra
-            where ra.membership_id = mem.id
+            where ra.tenant_id = p_tenant_id
+              and ra.membership_id = mem.id
+              and (ra.expires_at is null or ra.expires_at > now())
+              and (
+                v_can_read_all_members
+                or mem.id = v_membership_id
+                or (ra.scope_id is not null and ra.scope_id = any(v_visible_member_scopes))
+              )
           ) as grants
         from multitenancy.memberships mem
         left join multitenancy.profiles prof on prof.user_id = mem.user_id
         where mem.tenant_id = p_tenant_id
+          and (
+            v_can_read_all_members
+            or mem.id = v_membership_id
+            or exists (
+              select 1
+              from multitenancy.role_assignments ra
+              where ra.tenant_id = p_tenant_id
+                and ra.membership_id = mem.id
+                and (ra.expires_at is null or ra.expires_at > now())
+                and ra.scope_id is not null
+                and ra.scope_id = any(v_visible_member_scopes)
+            )
+            or exists (
+              select 1
+              from multitenancy.group_members gm
+              join multitenancy.role_assignments ra
+                on ra.tenant_id = p_tenant_id
+               and ra.group_id = gm.group_id
+              where gm.tenant_id = p_tenant_id
+                and gm.membership_id = mem.id
+                and (gm.expires_at is null or gm.expires_at > now())
+                and (ra.expires_at is null or ra.expires_at > now())
+                and ra.scope_id is not null
+                and ra.scope_id = any(v_visible_member_scopes)
+            )
+          )
           and (p_cursor is null or (mem.created_at, mem.id) > (v_after_created_at, v_after_id))
         order by mem.created_at, mem.id
         limit p_limit + 1
@@ -148,11 +315,26 @@ begin
       select coalesce(jsonb_agg(to_jsonb(x) order by x.created_at desc, x.id desc), '[]'::jsonb)
       into v_items
       from (
-        select id, email, email_normalized, expires_at, revoked_at, accepted_at, created_at
-        from multitenancy.invitations
-        where tenant_id = p_tenant_id
-          and (p_cursor is null or (created_at, id) < (v_after_created_at, v_after_id))
-        order by created_at desc, id desc
+        select i.id, i.email, i.email_normalized, i.expires_at, i.revoked_at, i.accepted_at, i.created_at
+        from multitenancy.invitations i
+        where i.tenant_id = p_tenant_id
+          and (
+            v_can_read_all_members
+            or i.inviter_user_id = v_uid
+            or (
+              exists (
+                select 1 from multitenancy.invitation_grants ig
+                where ig.invitation_id = i.id
+              )
+              and not exists (
+                select 1 from multitenancy.invitation_grants ig
+                where ig.invitation_id = i.id
+                  and (ig.scope_id is null or not (ig.scope_id = any(v_visible_member_scopes)))
+              )
+            )
+          )
+          and (p_cursor is null or (i.created_at, i.id) < (v_after_created_at, v_after_id))
+        order by i.created_at desc, i.id desc
         limit p_limit + 1
       ) x;
 
@@ -163,6 +345,7 @@ begin
         select id, actor_user_id, command, entity_type, entity_id, payload, created_at
         from multitenancy.audit_events
         where tenant_id = p_tenant_id
+          and (v_can_read_all_audit or actor_user_id = v_uid)
           and (p_cursor is null or (created_at, id) < (v_after_created_at, v_after_id))
         order by created_at desc, id desc
         limit p_limit + 1
@@ -182,7 +365,7 @@ begin
       case
         when p_section = 'scopes' then
           jsonb_build_object('kind', v_last->>'kind', 'key', v_last->>'key', 'id', v_last->>'id')
-        when p_section in ('permissions', 'roles') then
+        when p_section in ('permissions', 'roles', 'groups') then
           jsonb_build_object('key', v_last->>'key', 'id', v_last->>'id')
         else
           jsonb_build_object('created_at', v_last->>'created_at', 'id', v_last->>'id')

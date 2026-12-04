@@ -1,6 +1,6 @@
 -- 003_rbac.sql
--- supabase-multitenancy v0.3.0 — RBAC: permissions, roles, access levels, assignments
--- Purpose: Global permission catalog + DBA-managed tenant role profiles with scoped assignments.
+-- supabase-multitenancy v0.4.0 — RBAC: permissions, roles, access levels, direct & group assignments
+-- Purpose: Global permission catalog + DBA-managed role profiles with scoped, group, and time-bound grants.
 -- Dependencies: 002_identities
 
 -- ---------------------------------------------------------------------------
@@ -20,7 +20,10 @@ create index if not exists idx_permissions_origin on multitenancy.permissions(or
 -- Reserved package permissions (idempotent seed)
 insert into multitenancy.permissions (key, origin, description) values
   ('multitenancy.tenant.manage', 'package', 'Manage tenant settings and ownership'),
+  ('multitenancy.scopes.read', 'package', 'Read all scopes in tenant'),
   ('multitenancy.scopes.manage', 'package', 'Manage scopes'),
+  ('multitenancy.groups.read', 'package', 'Read groups and group memberships'),
+  ('multitenancy.groups.manage', 'package', 'Manage groups, group members, and group grants'),
   ('multitenancy.members.read', 'package', 'Read members'),
   ('multitenancy.members.manage', 'package', 'Manage members and roles'),
   ('multitenancy.members.invite', 'package', 'Invite members'),
@@ -64,39 +67,73 @@ revoke all on table multitenancy.roles, multitenancy.role_permissions
   from public, anon, authenticated, service_role;
 
 -- ---------------------------------------------------------------------------
--- role_assignments — membership ↔ role, optionally scoped
--- Tenant-wide when scope_id IS NULL, otherwise scoped to one scope.
--- Multiple rows = union of permissions (user has several roles).
+-- role_assignments — (membership XOR group) ↔ role, optionally scoped & time-bound
+-- Tenant-wide when scope_id IS NULL, otherwise scoped to one scope (inherited down tree).
+-- Multiple rows = union of permissions (user has several roles or groups).
 -- ---------------------------------------------------------------------------
 create table if not exists multitenancy.role_assignments (
   id uuid primary key default gen_random_uuid(),
   tenant_id uuid not null,
-  membership_id uuid not null,
+  membership_id uuid,
+  group_id uuid,
   role_id uuid not null references multitenancy.roles(id) on delete cascade,
   scope_id uuid, -- nullable = tenant-wide
+  expires_at timestamptz, -- nullable = permanent grant
   created_at timestamptz not null default now(),
-  unique(membership_id, role_id, scope_id),
+  constraint chk_role_assignments_principal check (
+    (membership_id is not null and group_id is null)
+    or (membership_id is null and group_id is not null)
+  ),
   foreign key (tenant_id, membership_id)
     references multitenancy.memberships(tenant_id, id) on delete cascade,
+  foreign key (tenant_id, group_id)
+    references multitenancy.groups(tenant_id, id) on delete cascade,
   foreign key (tenant_id, scope_id)
     references multitenancy.scopes(tenant_id, id) on delete cascade
 );
-create index if not exists idx_role_assignments_membership on multitenancy.role_assignments(membership_id);
+create index if not exists idx_role_assignments_membership
+  on multitenancy.role_assignments(tenant_id, membership_id, scope_id)
+  where membership_id is not null;
+create index if not exists idx_role_assignments_group
+  on multitenancy.role_assignments(tenant_id, group_id, scope_id)
+  where group_id is not null;
 create index if not exists idx_role_assignments_role on multitenancy.role_assignments(role_id);
 create index if not exists idx_role_assignments_scope on multitenancy.role_assignments(scope_id);
-create unique index if not exists uq_role_assignments_tenant_wide
-  on multitenancy.role_assignments(membership_id, role_id) where scope_id is null;
 
--- Enforce that role, membership, and scope all belong to the same tenant
+create unique index if not exists uq_role_assignments_member_scoped
+  on multitenancy.role_assignments(membership_id, role_id, scope_id)
+  where membership_id is not null and scope_id is not null;
+create unique index if not exists uq_role_assignments_tenant_wide
+  on multitenancy.role_assignments(membership_id, role_id)
+  where membership_id is not null and scope_id is null;
+create unique index if not exists uq_role_assignments_group_scoped
+  on multitenancy.role_assignments(group_id, role_id, scope_id)
+  where group_id is not null and scope_id is not null;
+create unique index if not exists uq_role_assignments_group_tenant_wide
+  on multitenancy.role_assignments(group_id, role_id)
+  where group_id is not null and scope_id is null;
+
+-- Enforce that role, principal (membership or group), and scope all belong to the same tenant
 create or replace function multitenancy.enforce_assignment_scope_tenant()
 returns trigger language plpgsql security definer set search_path = '' as $$
-declare v_membership_tenant uuid; v_role_tenant uuid; v_scope_tenant uuid;
+declare
+  v_principal_tenant uuid;
+  v_role_tenant uuid;
+  v_scope_tenant uuid;
 begin
-  select tenant_id into v_membership_tenant from multitenancy.memberships where id = new.membership_id;
-  select tenant_id into v_role_tenant from multitenancy.roles where id = new.role_id;
-  if v_membership_tenant is null or new.tenant_id <> v_membership_tenant then
-    raise exception 'assignment tenant must match membership tenant' using errcode='23503';
+  if new.membership_id is not null then
+    select tenant_id into v_principal_tenant from multitenancy.memberships where id = new.membership_id;
+    if v_principal_tenant is null or new.tenant_id <> v_principal_tenant then
+      raise exception 'assignment tenant must match membership tenant' using errcode='23503';
+    end if;
+  elsif new.group_id is not null then
+    select tenant_id into v_principal_tenant from multitenancy.groups where id = new.group_id;
+    if v_principal_tenant is null or new.tenant_id <> v_principal_tenant then
+      raise exception 'assignment tenant must match group tenant' using errcode='23503';
+    end if;
   end if;
+
+  select tenant_id into v_role_tenant from multitenancy.roles where id = new.role_id;
   if v_role_tenant is not null and v_role_tenant <> new.tenant_id then
     raise exception 'role is restricted to another tenant' using errcode='23503';
   end if;

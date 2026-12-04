@@ -1,5 +1,5 @@
 -- 008_rpc_cursor.sql
--- supabase-multitenancy v0.3.0 — Keyset pagination cursor encoding and decoding
+-- supabase-multitenancy v0.4.0 — Keyset pagination cursor encoding and decoding
 -- Purpose: URL-safe Base64 token serialization and deserialization for opaque keyset pagination.
 -- Dependencies: 001_base
 
@@ -52,7 +52,7 @@ begin
       raise exception 'missing cursor timestamp';
     elsif p_section = 'scopes' and (v_payload#>>'{after,kind}' is null or v_payload#>>'{after,key}' is null) then
       raise exception 'missing cursor scope attributes';
-    elsif p_section in ('permissions', 'roles') and (v_payload#>>'{after,key}' is null) then
+    elsif p_section in ('permissions', 'roles', 'groups') and (v_payload#>>'{after,key}' is null) then
       raise exception 'missing cursor key';
     end if;
 

@@ -84,3 +84,43 @@ test("unknown database errors are not mislabeled as forbidden", async () => {
     return error instanceof MultitenancyError && error.code === "UNKNOWN";
   });
 });
+
+test("v0.4.0 groups, scoped grants, and scope.move route through admin/context RPCs", async () => {
+  const calls: Array<{ fn: string; params: Record<string, unknown> }> = [];
+  const client = createMultitenancyClient(mockClient((fn, params) => {
+    calls.push({ fn, params });
+    if (fn === "context" && params.p_section === "groups") {
+      return [{ id: "g1", key: "care-team", name: "Care Team", member_count: 2, grants: [] }];
+    }
+    return { ok: true };
+  }));
+
+  const groups = await client.groups.list("tenant-1");
+  assert.equal(groups[0].key, "care-team");
+  await client.groups.addMember("tenant-1", "g1", "m1", { expires_at: "2027-01-01T00:00:00Z" });
+  await client.groups.addGrant("tenant-1", "g1", { role_key: "clinician", scope_id: "s1" });
+  await client.members.addGrant("tenant-1", "m1", { role_key: "clinician", scope_id: "s1" });
+  await client.members.removeGrant("tenant-1", "m1", { role_key: "clinician", scope_id: "s1" });
+  await client.scopes.move("tenant-1", "s2", "s1");
+
+  assert.deepEqual(
+    calls.map((c) => (c.fn === "admin" ? c.params.p_command : `${c.fn}:${c.params.p_section}`)),
+    ["context:groups", "group.add_member", "group.add_grant", "member.add_grant", "member.remove_grant", "scope.move"],
+  );
+});
+
+test("SCOPE_CYCLE and MAX_SCOPE_DEPTH map to dedicated MultitenancyError codes", async () => {
+  const cycleClient = createMultitenancyClient(mockClient(() => {
+    throw { message: "SCOPE_CYCLE: cannot move scope into itself", code: "22023" };
+  }));
+  await assert.rejects(() => cycleClient.scopes.move("t1", "s1", "s1"), (error: unknown) => {
+    return error instanceof MultitenancyError && error.code === "SCOPE_CYCLE";
+  });
+
+  const depthClient = createMultitenancyClient(mockClient(() => {
+    throw { message: "MAX_SCOPE_DEPTH: depth > 8", code: "22023" };
+  }));
+  await assert.rejects(() => depthClient.scopes.create("t1", { kind: "project", key: "k", name: "n", parent_scope_id: "s1" }), (error: unknown) => {
+    return error instanceof MultitenancyError && error.code === "MAX_SCOPE_DEPTH";
+  });
+});

@@ -1,5 +1,5 @@
 -- Generated release artifact. Do not edit; edit sql/migrations instead.
--- supabase-multitenancy v0.3.0
+-- supabase-multitenancy v0.4.0
 
 -- BEGIN 001_base.sql
 -- 001_base.sql
@@ -45,8 +45,8 @@ insert into multitenancy.settings (id) values (1) on conflict (id) do nothing;
 
 -- BEGIN 002_identities.sql
 -- 002_identities.sql
--- supabase-multitenancy v0.3.0 — Identities: profiles, tenants, scopes, memberships
--- Purpose: Tenant and membership roots. auth.users is the sole identity source.
+-- supabase-multitenancy v0.4.0 — Identities: profiles, tenants, hierarchical scopes, memberships, groups
+-- Purpose: Tenant, scope-tree, membership, and group roots. auth.users is the sole identity source.
 -- Dependencies: 001_base
 
 -- ---------------------------------------------------------------------------
@@ -103,25 +103,209 @@ create trigger trg_tenants_touch before update on multitenancy.tenants
   for each row execute function multitenancy.touch_updated_at();
 
 -- ---------------------------------------------------------------------------
--- scopes — flat typed scopes per tenant (e.g., project, warehouse, client)
+-- scopes — hierarchical typed scopes per tenant (e.g., dept -> project -> patient)
 -- ---------------------------------------------------------------------------
 create table if not exists multitenancy.scopes (
   id uuid primary key default gen_random_uuid(),
   tenant_id uuid not null references multitenancy.tenants(id) on delete cascade,
+  parent_scope_id uuid,
   kind text not null check (kind ~ '^[a-z][a-z0-9_]{1,39}$'),
   key text not null check (key ~ '^[a-zA-Z0-9_-]{1,80}$'),
   name text not null check (char_length(name) between 1 and 120),
   metadata jsonb not null default '{}'::jsonb,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
-  unique(tenant_id, kind, key)
+  unique(tenant_id, kind, key),
+  unique(tenant_id, id),
+  check (parent_scope_id is null or parent_scope_id <> id),
+  foreign key (tenant_id, parent_scope_id)
+    references multitenancy.scopes(tenant_id, id) on delete restrict
 );
 -- Composite unique for FK target (tenant_id, id) — lets app tables FK both columns
 create unique index if not exists uq_scopes_tenant_id on multitenancy.scopes(tenant_id, id);
 create index if not exists idx_scopes_tenant_kind on multitenancy.scopes(tenant_id, kind);
+create index if not exists idx_scopes_tenant_parent on multitenancy.scopes(tenant_id, parent_scope_id);
 drop trigger if exists trg_scopes_touch on multitenancy.scopes;
 create trigger trg_scopes_touch before update on multitenancy.scopes
   for each row execute function multitenancy.touch_updated_at();
+
+-- ---------------------------------------------------------------------------
+-- scope_ancestors — trigger-maintained closure table for O(1) hierarchy checks
+-- Depth 0 = self, max depth = 8. Strict top-down inheritance (ancestor -> descendant).
+-- ---------------------------------------------------------------------------
+create table if not exists multitenancy.scope_ancestors (
+  tenant_id uuid not null,
+  ancestor_id uuid not null,
+  descendant_id uuid not null,
+  depth int not null check (depth >= 0 and depth <= 8),
+  primary key (descendant_id, ancestor_id),
+  foreign key (tenant_id, ancestor_id)
+    references multitenancy.scopes(tenant_id, id) on delete cascade,
+  foreign key (tenant_id, descendant_id)
+    references multitenancy.scopes(tenant_id, id) on delete cascade
+);
+create index if not exists idx_scope_ancestors_tenant_desc
+  on multitenancy.scope_ancestors(tenant_id, descendant_id, ancestor_id);
+create index if not exists idx_scope_ancestors_tenant_anc
+  on multitenancy.scope_ancestors(tenant_id, ancestor_id, descendant_id);
+
+create or replace function multitenancy.scopes_ancestors_after_insert()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_parent_depth int;
+begin
+  if new.parent_scope_id is not null then
+    select max(depth) into v_parent_depth
+    from multitenancy.scope_ancestors
+    where tenant_id = new.tenant_id
+      and descendant_id = new.parent_scope_id;
+
+    if v_parent_depth is null then
+      raise exception 'INVALID_INPUT: parent scope not found in tenant' using errcode = '22P02';
+    end if;
+
+    if v_parent_depth + 1 > 8 then
+      raise exception 'MAX_SCOPE_DEPTH: scope hierarchy depth cannot exceed 8' using errcode = '22023';
+    end if;
+  end if;
+
+  insert into multitenancy.scope_ancestors (tenant_id, ancestor_id, descendant_id, depth)
+  values (new.tenant_id, new.id, new.id, 0)
+  on conflict (descendant_id, ancestor_id) do nothing;
+
+  if new.parent_scope_id is not null then
+    insert into multitenancy.scope_ancestors (tenant_id, ancestor_id, descendant_id, depth)
+    select new.tenant_id, a.ancestor_id, new.id, a.depth + 1
+    from multitenancy.scope_ancestors a
+    where a.tenant_id = new.tenant_id
+      and a.descendant_id = new.parent_scope_id
+    on conflict (descendant_id, ancestor_id) do nothing;
+  end if;
+
+  return new;
+end;
+$$;
+revoke all on function multitenancy.scopes_ancestors_after_insert() from public, anon, authenticated;
+grant execute on function multitenancy.scopes_ancestors_after_insert() to service_role;
+
+drop trigger if exists trg_scopes_ancestors_insert on multitenancy.scopes;
+create trigger trg_scopes_ancestors_insert
+  after insert on multitenancy.scopes
+  for each row execute function multitenancy.scopes_ancestors_after_insert();
+
+create or replace function multitenancy.scopes_ancestors_before_move()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_parent_depth   int;
+  v_subtree_height int;
+begin
+  if old.parent_scope_id is not distinct from new.parent_scope_id then
+    return new;
+  end if;
+
+  if new.parent_scope_id is not null then
+    if exists (
+      select 1
+      from multitenancy.scope_ancestors
+      where tenant_id = new.tenant_id
+        and ancestor_id = new.id
+        and descendant_id = new.parent_scope_id
+    ) then
+      raise exception 'SCOPE_CYCLE: cannot move scope into itself or its descendant' using errcode = '22023';
+    end if;
+
+    select max(depth) into v_parent_depth
+    from multitenancy.scope_ancestors
+    where tenant_id = new.tenant_id
+      and descendant_id = new.parent_scope_id;
+
+    if v_parent_depth is null then
+      raise exception 'INVALID_INPUT: target parent scope not found in tenant' using errcode = '22P02';
+    end if;
+
+    select coalesce(max(depth), 0) into v_subtree_height
+    from multitenancy.scope_ancestors
+    where tenant_id = new.tenant_id
+      and ancestor_id = new.id;
+
+    if v_parent_depth + 1 + v_subtree_height > 8 then
+      raise exception 'MAX_SCOPE_DEPTH: scope hierarchy depth cannot exceed 8' using errcode = '22023';
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+revoke all on function multitenancy.scopes_ancestors_before_move() from public, anon, authenticated;
+grant execute on function multitenancy.scopes_ancestors_before_move() to service_role;
+
+drop trigger if exists trg_scopes_ancestors_before_move on multitenancy.scopes;
+create trigger trg_scopes_ancestors_before_move
+  before update of parent_scope_id on multitenancy.scopes
+  for each row execute function multitenancy.scopes_ancestors_before_move();
+
+create or replace function multitenancy.scopes_ancestors_after_move()
+returns trigger
+language plpgsql
+security definer
+set search_path = ''
+as $$
+begin
+  if old.parent_scope_id is not distinct from new.parent_scope_id then
+    return new;
+  end if;
+
+  -- Remove all ancestor links crossing strictly above the moved subtree root.
+  delete from multitenancy.scope_ancestors
+  where tenant_id = new.tenant_id
+    and descendant_id in (
+      select d.descendant_id
+      from multitenancy.scope_ancestors d
+      where d.tenant_id = new.tenant_id
+        and d.ancestor_id = new.id
+    )
+    and ancestor_id not in (
+      select d.descendant_id
+      from multitenancy.scope_ancestors d
+      where d.tenant_id = new.tenant_id
+        and d.ancestor_id = new.id
+    );
+
+  -- Re-attach moved subtree under new parent's full ancestor chain.
+  if new.parent_scope_id is not null then
+    insert into multitenancy.scope_ancestors (tenant_id, ancestor_id, descendant_id, depth)
+    select
+      new.tenant_id,
+      a.ancestor_id,
+      d.descendant_id,
+      a.depth + d.depth + 1
+    from multitenancy.scope_ancestors a
+    cross join multitenancy.scope_ancestors d
+    where a.tenant_id = new.tenant_id
+      and a.descendant_id = new.parent_scope_id
+      and d.tenant_id = new.tenant_id
+      and d.ancestor_id = new.id
+    on conflict (descendant_id, ancestor_id) do update set depth = excluded.depth;
+  end if;
+
+  return new;
+end;
+$$;
+revoke all on function multitenancy.scopes_ancestors_after_move() from public, anon, authenticated;
+grant execute on function multitenancy.scopes_ancestors_after_move() to service_role;
+
+drop trigger if exists trg_scopes_ancestors_after_move on multitenancy.scopes;
+create trigger trg_scopes_ancestors_after_move
+  after update of parent_scope_id on multitenancy.scopes
+  for each row execute function multitenancy.scopes_ancestors_after_move();
 
 -- ---------------------------------------------------------------------------
 -- memberships — user ↔ tenant, active|suspended|removed
@@ -142,12 +326,52 @@ create index if not exists idx_memberships_tenant_user_status on multitenancy.me
 drop trigger if exists trg_memberships_touch on multitenancy.memberships;
 create trigger trg_memberships_touch before update on multitenancy.memberships
   for each row execute function multitenancy.touch_updated_at();
+
+-- ---------------------------------------------------------------------------
+-- groups — teams / care teams / departments within a tenant
+-- ---------------------------------------------------------------------------
+create table if not exists multitenancy.groups (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null references multitenancy.tenants(id) on delete cascade,
+  key text not null check (key ~ '^[a-zA-Z0-9_-]{1,80}$'),
+  name text not null check (char_length(name) between 1 and 120),
+  metadata jsonb not null default '{}'::jsonb,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique(tenant_id, key),
+  unique(tenant_id, id)
+);
+create index if not exists idx_groups_tenant_key on multitenancy.groups(tenant_id, key);
+drop trigger if exists trg_groups_touch on multitenancy.groups;
+create trigger trg_groups_touch before update on multitenancy.groups
+  for each row execute function multitenancy.touch_updated_at();
+
+-- ---------------------------------------------------------------------------
+-- group_members — membership ↔ group, with optional time-bound expires_at
+-- ---------------------------------------------------------------------------
+create table if not exists multitenancy.group_members (
+  id uuid primary key default gen_random_uuid(),
+  tenant_id uuid not null,
+  group_id uuid not null,
+  membership_id uuid not null,
+  expires_at timestamptz,
+  created_at timestamptz not null default now(),
+  unique(group_id, membership_id),
+  foreign key (tenant_id, group_id)
+    references multitenancy.groups(tenant_id, id) on delete cascade,
+  foreign key (tenant_id, membership_id)
+    references multitenancy.memberships(tenant_id, id) on delete cascade
+);
+create index if not exists idx_group_members_membership
+  on multitenancy.group_members(tenant_id, membership_id, group_id);
+create index if not exists idx_group_members_group
+  on multitenancy.group_members(tenant_id, group_id);
 -- END 002_identities.sql
 
 -- BEGIN 003_rbac.sql
 -- 003_rbac.sql
--- supabase-multitenancy v0.3.0 — RBAC: permissions, roles, access levels, assignments
--- Purpose: Global permission catalog + DBA-managed tenant role profiles with scoped assignments.
+-- supabase-multitenancy v0.4.0 — RBAC: permissions, roles, access levels, direct & group assignments
+-- Purpose: Global permission catalog + DBA-managed role profiles with scoped, group, and time-bound grants.
 -- Dependencies: 002_identities
 
 -- ---------------------------------------------------------------------------
@@ -167,7 +391,10 @@ create index if not exists idx_permissions_origin on multitenancy.permissions(or
 -- Reserved package permissions (idempotent seed)
 insert into multitenancy.permissions (key, origin, description) values
   ('multitenancy.tenant.manage', 'package', 'Manage tenant settings and ownership'),
+  ('multitenancy.scopes.read', 'package', 'Read all scopes in tenant'),
   ('multitenancy.scopes.manage', 'package', 'Manage scopes'),
+  ('multitenancy.groups.read', 'package', 'Read groups and group memberships'),
+  ('multitenancy.groups.manage', 'package', 'Manage groups, group members, and group grants'),
   ('multitenancy.members.read', 'package', 'Read members'),
   ('multitenancy.members.manage', 'package', 'Manage members and roles'),
   ('multitenancy.members.invite', 'package', 'Invite members'),
@@ -211,39 +438,73 @@ revoke all on table multitenancy.roles, multitenancy.role_permissions
   from public, anon, authenticated, service_role;
 
 -- ---------------------------------------------------------------------------
--- role_assignments — membership ↔ role, optionally scoped
--- Tenant-wide when scope_id IS NULL, otherwise scoped to one scope.
--- Multiple rows = union of permissions (user has several roles).
+-- role_assignments — (membership XOR group) ↔ role, optionally scoped & time-bound
+-- Tenant-wide when scope_id IS NULL, otherwise scoped to one scope (inherited down tree).
+-- Multiple rows = union of permissions (user has several roles or groups).
 -- ---------------------------------------------------------------------------
 create table if not exists multitenancy.role_assignments (
   id uuid primary key default gen_random_uuid(),
   tenant_id uuid not null,
-  membership_id uuid not null,
+  membership_id uuid,
+  group_id uuid,
   role_id uuid not null references multitenancy.roles(id) on delete cascade,
   scope_id uuid, -- nullable = tenant-wide
+  expires_at timestamptz, -- nullable = permanent grant
   created_at timestamptz not null default now(),
-  unique(membership_id, role_id, scope_id),
+  constraint chk_role_assignments_principal check (
+    (membership_id is not null and group_id is null)
+    or (membership_id is null and group_id is not null)
+  ),
   foreign key (tenant_id, membership_id)
     references multitenancy.memberships(tenant_id, id) on delete cascade,
+  foreign key (tenant_id, group_id)
+    references multitenancy.groups(tenant_id, id) on delete cascade,
   foreign key (tenant_id, scope_id)
     references multitenancy.scopes(tenant_id, id) on delete cascade
 );
-create index if not exists idx_role_assignments_membership on multitenancy.role_assignments(membership_id);
+create index if not exists idx_role_assignments_membership
+  on multitenancy.role_assignments(tenant_id, membership_id, scope_id)
+  where membership_id is not null;
+create index if not exists idx_role_assignments_group
+  on multitenancy.role_assignments(tenant_id, group_id, scope_id)
+  where group_id is not null;
 create index if not exists idx_role_assignments_role on multitenancy.role_assignments(role_id);
 create index if not exists idx_role_assignments_scope on multitenancy.role_assignments(scope_id);
-create unique index if not exists uq_role_assignments_tenant_wide
-  on multitenancy.role_assignments(membership_id, role_id) where scope_id is null;
 
--- Enforce that role, membership, and scope all belong to the same tenant
+create unique index if not exists uq_role_assignments_member_scoped
+  on multitenancy.role_assignments(membership_id, role_id, scope_id)
+  where membership_id is not null and scope_id is not null;
+create unique index if not exists uq_role_assignments_tenant_wide
+  on multitenancy.role_assignments(membership_id, role_id)
+  where membership_id is not null and scope_id is null;
+create unique index if not exists uq_role_assignments_group_scoped
+  on multitenancy.role_assignments(group_id, role_id, scope_id)
+  where group_id is not null and scope_id is not null;
+create unique index if not exists uq_role_assignments_group_tenant_wide
+  on multitenancy.role_assignments(group_id, role_id)
+  where group_id is not null and scope_id is null;
+
+-- Enforce that role, principal (membership or group), and scope all belong to the same tenant
 create or replace function multitenancy.enforce_assignment_scope_tenant()
 returns trigger language plpgsql security definer set search_path = '' as $$
-declare v_membership_tenant uuid; v_role_tenant uuid; v_scope_tenant uuid;
+declare
+  v_principal_tenant uuid;
+  v_role_tenant uuid;
+  v_scope_tenant uuid;
 begin
-  select tenant_id into v_membership_tenant from multitenancy.memberships where id = new.membership_id;
-  select tenant_id into v_role_tenant from multitenancy.roles where id = new.role_id;
-  if v_membership_tenant is null or new.tenant_id <> v_membership_tenant then
-    raise exception 'assignment tenant must match membership tenant' using errcode='23503';
+  if new.membership_id is not null then
+    select tenant_id into v_principal_tenant from multitenancy.memberships where id = new.membership_id;
+    if v_principal_tenant is null or new.tenant_id <> v_principal_tenant then
+      raise exception 'assignment tenant must match membership tenant' using errcode='23503';
+    end if;
+  elsif new.group_id is not null then
+    select tenant_id into v_principal_tenant from multitenancy.groups where id = new.group_id;
+    if v_principal_tenant is null or new.tenant_id <> v_principal_tenant then
+      raise exception 'assignment tenant must match group tenant' using errcode='23503';
+    end if;
   end if;
+
+  select tenant_id into v_role_tenant from multitenancy.roles where id = new.role_id;
   if v_role_tenant is not null and v_role_tenant <> new.tenant_id then
     raise exception 'role is restricted to another tenant' using errcode='23503';
   end if;
@@ -264,8 +525,8 @@ create trigger trg_assignments_scope_check
 
 -- BEGIN 004_invitations.sql
 -- 004_invitations.sql
--- supabase-multitenancy v0.3.0 — Invitations with one-time tokens
--- Purpose: Full lifecycle — expiry, revoke, resend, email-match, atomic accept.
+-- supabase-multitenancy v0.4.0 — Invitations with one-time tokens & scoped inviter isolation
+-- Purpose: Full lifecycle — expiry, revoke, resend, email-match, atomic accept, time-bound grants.
 -- Security: 256-bit entropy, URL-safe base64url, SHA-256 hash only, raw token once.
 -- Dependencies: 003_rbac
 
@@ -285,9 +546,14 @@ create table if not exists multitenancy.invitations (
 );
 create index if not exists idx_invitations_tenant_email on multitenancy.invitations(tenant_id, email_normalized);
 create unique index if not exists uq_invitations_hash on multitenancy.invitations(token_hash);
--- One active invitation per (tenant, normalized_email)
+-- One active invitation per (tenant, normalized_email, inviter) so independent scoped managers
+-- (e.g. Doctor A and Doctor B) can invite the same person to disjoint scopes without collision or leak.
 create unique index if not exists uq_invitations_active_per_email
-  on multitenancy.invitations(tenant_id, email_normalized)
+  on multitenancy.invitations(
+    tenant_id,
+    email_normalized,
+    coalesce(inviter_user_id, '00000000-0000-0000-0000-000000000000'::uuid)
+  )
   where revoked_at is null and accepted_at is null;
 drop trigger if exists trg_invitations_touch on multitenancy.invitations;
 create trigger trg_invitations_touch before update on multitenancy.invitations
@@ -299,6 +565,7 @@ create table if not exists multitenancy.invitation_grants (
   invitation_id uuid not null references multitenancy.invitations(id) on delete cascade,
   role_id uuid not null references multitenancy.roles(id) on delete cascade,
   scope_id uuid references multitenancy.scopes(id) on delete cascade,
+  expires_at timestamptz,
   created_at timestamptz not null default now(),
   unique(invitation_id, role_id, scope_id)
 );
@@ -383,14 +650,18 @@ create trigger trg_audit_no_update
 
 -- BEGIN 006_authorize.sql
 -- 006_authorize.sql
--- supabase-multitenancy v0.3.0 — Authorization helpers and internal RLS lockdown
--- Purpose: Resolve a user's effective permission level without inspecting app rows.
+-- supabase-multitenancy v0.4.0 — Authorization helpers and internal RLS lockdown
+-- Purpose: Resolve a user's effective permission level across direct & group grants,
+--          hierarchical scopes (scope_ancestors), and time-bound expirations (expires_at).
 -- Dependencies: 002_identities, 003_rbac, 004_invitations, 005_audit
 
 alter table multitenancy.profiles enable row level security;
 alter table multitenancy.tenants enable row level security;
 alter table multitenancy.scopes enable row level security;
+alter table multitenancy.scope_ancestors enable row level security;
 alter table multitenancy.memberships enable row level security;
+alter table multitenancy.groups enable row level security;
+alter table multitenancy.group_members enable row level security;
 alter table multitenancy.permissions enable row level security;
 alter table multitenancy.roles enable row level security;
 alter table multitenancy.role_permissions enable row level security;
@@ -405,16 +676,18 @@ do $$
 declare t text;
 begin
   foreach t in array array[
-    'profiles','tenants','scopes','memberships','permissions','roles',
-    'role_permissions','role_assignments','invitations','invitation_grants',
-    'audit_events','settings','package_meta'] loop
+    'profiles','tenants','scopes','scope_ancestors','memberships','groups','group_members',
+    'permissions','roles','role_permissions','role_assignments','invitations',
+    'invitation_grants','audit_events','settings','package_meta'] loop
     execute format('drop policy if exists "service_role all" on multitenancy.%I', t);
     execute format('create policy "service_role all" on multitenancy.%I for all to service_role using (true) with check (true)', t);
   end loop;
 end$$;
 
--- Effective access is a strict lattice: none < own < all. For multiple scopes,
--- every requested scope must be covered; the weakest covered scope wins.
+-- Effective access is a strict lattice: none < own < all.
+-- Grants union across direct membership assignments and active group assignments.
+-- Hierarchical scopes inherit top-down via scope_ancestors (ancestor -> descendant).
+-- For multiple requested scopes, every requested scope must be covered; the weakest wins (AND).
 create or replace function multitenancy.access_level(
   p_tenant_id uuid,
   p_permission text,
@@ -432,6 +705,7 @@ declare
   v_membership_id uuid;
   v_scope_id uuid;
   v_rank integer;
+  v_group_rank integer;
   v_effective_rank integer := 2;
 begin
   if v_uid is null or p_tenant_id is null or p_permission is null then
@@ -464,15 +738,35 @@ begin
   end if;
 
   if p_scope_ids is null or cardinality(p_scope_ids) = 0 then
-    select max(case rp.access_level when 'all' then 2 when 'own' then 1 else 0 end)
+    select coalesce(max(case rp.access_level when 'all' then 2 when 'own' then 1 else 0 end), 0)
       into v_rank
     from multitenancy.role_assignments ra
     join multitenancy.role_permissions rp on rp.role_id = ra.role_id
-    where ra.membership_id = v_membership_id
-      and ra.tenant_id = p_tenant_id
+    where ra.tenant_id = p_tenant_id
+      and ra.membership_id = v_membership_id
       and ra.scope_id is null
+      and (ra.expires_at is null or ra.expires_at > now())
       and rp.permission_id = v_permission_id;
-    return case coalesce(v_rank, 0) when 2 then 'all' when 1 then 'own' else 'none' end;
+
+    if v_rank < 2 then
+      select coalesce(max(case rp.access_level when 'all' then 2 when 'own' then 1 else 0 end), 0)
+        into v_group_rank
+      from multitenancy.group_members gm
+      join multitenancy.role_assignments ra
+        on ra.tenant_id = p_tenant_id
+       and ra.group_id = gm.group_id
+      join multitenancy.role_permissions rp on rp.role_id = ra.role_id
+      where gm.tenant_id = p_tenant_id
+        and gm.membership_id = v_membership_id
+        and (gm.expires_at is null or gm.expires_at > now())
+        and ra.scope_id is null
+        and (ra.expires_at is null or ra.expires_at > now())
+        and rp.permission_id = v_permission_id;
+
+      v_rank := greatest(v_rank, v_group_rank);
+    end if;
+
+    return case v_rank when 2 then 'all' when 1 then 'own' else 'none' end;
   end if;
 
   foreach v_scope_id in array p_scope_ids loop
@@ -481,20 +775,96 @@ begin
       where s.id = v_scope_id and s.tenant_id = p_tenant_id
     ) then return 'none'; end if;
 
-    select max(case rp.access_level when 'all' then 2 when 'own' then 1 else 0 end)
+    select coalesce(max(case rp.access_level when 'all' then 2 when 'own' then 1 else 0 end), 0)
       into v_rank
     from multitenancy.role_assignments ra
     join multitenancy.role_permissions rp on rp.role_id = ra.role_id
-    where ra.membership_id = v_membership_id
-      and ra.tenant_id = p_tenant_id
-      and (ra.scope_id is null or ra.scope_id = v_scope_id)
+    where ra.tenant_id = p_tenant_id
+      and ra.membership_id = v_membership_id
+      and (ra.expires_at is null or ra.expires_at > now())
+      and (
+        ra.scope_id is null or ra.scope_id = v_scope_id
+        or exists (
+          select 1
+          from multitenancy.scope_ancestors sa
+          where sa.tenant_id = p_tenant_id
+            and sa.descendant_id = v_scope_id
+            and sa.ancestor_id = ra.scope_id
+        )
+      )
       and rp.permission_id = v_permission_id;
 
-    if coalesce(v_rank, 0) = 0 then return 'none'; end if;
+    if v_rank < 2 then
+      select coalesce(max(case rp.access_level when 'all' then 2 when 'own' then 1 else 0 end), 0)
+        into v_group_rank
+      from multitenancy.group_members gm
+      join multitenancy.role_assignments ra
+        on ra.tenant_id = p_tenant_id
+       and ra.group_id = gm.group_id
+      join multitenancy.role_permissions rp on rp.role_id = ra.role_id
+      where gm.tenant_id = p_tenant_id
+        and gm.membership_id = v_membership_id
+        and (gm.expires_at is null or gm.expires_at > now())
+        and (ra.expires_at is null or ra.expires_at > now())
+        and (
+          ra.scope_id is null or ra.scope_id = v_scope_id
+          or exists (
+            select 1
+            from multitenancy.scope_ancestors sa
+            where sa.tenant_id = p_tenant_id
+              and sa.descendant_id = v_scope_id
+              and sa.ancestor_id = ra.scope_id
+          )
+        )
+        and rp.permission_id = v_permission_id;
+
+      v_rank := greatest(v_rank, v_group_rank);
+    end if;
+
+    if v_rank = 0 then return 'none'; end if;
     v_effective_rank := least(v_effective_rank, v_rank);
   end loop;
 
   return case v_effective_rank when 2 then 'all' when 1 then 'own' else 'none' end;
+end;
+$$;
+
+-- Disjunctive (OR) multi-scope resolver: returns the strongest access level across
+-- any valid scope in p_scope_ids (or tenant-wide if empty/null).
+create or replace function multitenancy.access_level_any(
+  p_tenant_id uuid,
+  p_permission text,
+  p_scope_ids uuid[] default null
+)
+returns text
+language plpgsql
+stable
+security definer
+set search_path = ''
+as $$
+declare
+  v_scope_id uuid;
+  v_level text;
+  v_best int := 0;
+begin
+  if p_scope_ids is not null then
+    p_scope_ids := array_remove(p_scope_ids, null);
+  end if;
+
+  if p_scope_ids is null or cardinality(p_scope_ids) = 0 then
+    return multitenancy.access_level(p_tenant_id, p_permission, null);
+  end if;
+
+  foreach v_scope_id in array p_scope_ids loop
+    v_level := multitenancy.access_level(p_tenant_id, p_permission, array[v_scope_id]);
+    if v_level = 'all' then
+      return 'all';
+    elsif v_level = 'own' then
+      v_best := greatest(v_best, 1);
+    end if;
+  end loop;
+
+  return case v_best when 1 then 'own' else 'none' end;
 end;
 $$;
 
@@ -517,6 +887,25 @@ as $$
   end
 $$;
 
+create or replace function multitenancy.has_access_any(
+  p_tenant_id uuid,
+  p_permission text,
+  p_scope_ids uuid[],
+  p_required_level text
+)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select case p_required_level
+    when 'own' then multitenancy.access_level_any(p_tenant_id, p_permission, p_scope_ids) in ('own', 'all')
+    when 'all' then multitenancy.access_level_any(p_tenant_id, p_permission, p_scope_ids) = 'all'
+    else false
+  end
+$$;
+
 -- Backward-compatible boolean helper: true means at least `own` access.
 create or replace function multitenancy.authorize(
   p_tenant_id uuid,
@@ -532,8 +921,57 @@ as $$
   select multitenancy.has_access(p_tenant_id, p_permission, p_scope_ids, 'own')
 $$;
 
+-- Internal helper: returns all scope IDs reachable via a membership's active direct
+-- or active group scoped assignments (expanding top-down through scope_ancestors).
+-- When p_permission is supplied, filters to assignments granting that permission.
+create or replace function multitenancy._accessible_scope_ids(
+  p_tenant_id uuid,
+  p_membership_id uuid,
+  p_permission text default null
+)
+returns setof uuid
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  with active_grants as (
+    select ra.scope_id, ra.role_id
+    from multitenancy.role_assignments ra
+    where ra.tenant_id = p_tenant_id
+      and ra.membership_id = p_membership_id
+      and ra.scope_id is not null
+      and (ra.expires_at is null or ra.expires_at > now())
+    union
+    select ra.scope_id, ra.role_id
+    from multitenancy.group_members gm
+    join multitenancy.role_assignments ra
+      on ra.tenant_id = p_tenant_id
+     and ra.group_id = gm.group_id
+    where gm.tenant_id = p_tenant_id
+      and gm.membership_id = p_membership_id
+      and (gm.expires_at is null or gm.expires_at > now())
+      and ra.scope_id is not null
+      and (ra.expires_at is null or ra.expires_at > now())
+  )
+  select distinct sa.descendant_id
+  from active_grants ag
+  join multitenancy.scope_ancestors sa
+    on sa.tenant_id = p_tenant_id
+   and sa.ancestor_id = ag.scope_id
+  where p_permission is null
+     or exists (
+       select 1
+       from multitenancy.role_permissions rp
+       join multitenancy.permissions perm on perm.id = rp.permission_id
+       where rp.role_id = ag.role_id
+         and perm.key = p_permission
+         and not perm.is_deprecated
+     );
+$$;
+
 -- Generated table triggers use this to prevent moving a protected row between
--- tenants or scopes during UPDATE. TG_ARGV contains column names.
+-- tenants (and optionally scopes) during UPDATE. TG_ARGV contains column names.
 create or replace function multitenancy.enforce_protected_keys_immutable()
 returns trigger
 language plpgsql
@@ -556,16 +994,22 @@ $$;
 
 grant usage on schema multitenancy to anon, authenticated, service_role;
 revoke all on function multitenancy.access_level(uuid,text,uuid[]) from public, anon;
+revoke all on function multitenancy.access_level_any(uuid,text,uuid[]) from public, anon;
 revoke all on function multitenancy.has_access(uuid,text,uuid[],text) from public, anon;
+revoke all on function multitenancy.has_access_any(uuid,text,uuid[],text) from public, anon;
 revoke all on function multitenancy.authorize(uuid,text,uuid[]) from public, anon;
+revoke all on function multitenancy._accessible_scope_ids(uuid,uuid,text) from public, anon, authenticated;
 revoke all on function multitenancy.enforce_protected_keys_immutable() from public, anon;
 grant execute on function multitenancy.access_level(uuid,text,uuid[]) to authenticated, service_role;
+grant execute on function multitenancy.access_level_any(uuid,text,uuid[]) to authenticated, service_role;
 grant execute on function multitenancy.has_access(uuid,text,uuid[],text) to authenticated, service_role;
+grant execute on function multitenancy.has_access_any(uuid,text,uuid[],text) to authenticated, service_role;
 grant execute on function multitenancy.authorize(uuid,text,uuid[]) to authenticated, service_role;
+grant execute on function multitenancy._accessible_scope_ids(uuid,uuid,text) to service_role;
 grant execute on function multitenancy.enforce_protected_keys_immutable() to authenticated, service_role;
 
 comment on function multitenancy.access_level(uuid,text,uuid[]) is
-  'Returns none, own, or all using live tenant membership and role assignments.';
+  'Returns none, own, or all using live tenant membership, direct/group role assignments, hierarchical scopes, and expirations.';
 -- END 006_authorize.sql
 
 -- BEGIN 007_rpc_tenant.sql
@@ -684,7 +1128,7 @@ grant execute on function multitenancy.can(uuid, text, uuid[]) to authenticated,
 
 -- BEGIN 008_rpc_cursor.sql
 -- 008_rpc_cursor.sql
--- supabase-multitenancy v0.3.0 — Keyset pagination cursor encoding and decoding
+-- supabase-multitenancy v0.4.0 — Keyset pagination cursor encoding and decoding
 -- Purpose: URL-safe Base64 token serialization and deserialization for opaque keyset pagination.
 -- Dependencies: 001_base
 
@@ -737,7 +1181,7 @@ begin
       raise exception 'missing cursor timestamp';
     elsif p_section = 'scopes' and (v_payload#>>'{after,kind}' is null or v_payload#>>'{after,key}' is null) then
       raise exception 'missing cursor scope attributes';
-    elsif p_section in ('permissions', 'roles') and (v_payload#>>'{after,key}' is null) then
+    elsif p_section in ('permissions', 'roles', 'groups') and (v_payload#>>'{after,key}' is null) then
       raise exception 'missing cursor key';
     end if;
 
@@ -800,8 +1244,9 @@ grant execute on function multitenancy._cursor_encode(uuid, text, jsonb) to serv
 
 -- BEGIN 009_rpc_context.sql
 -- 009_rpc_context.sql
--- supabase-multitenancy v0.3.0 — Context discovery & keyset cursor pagination
--- Purpose: Keyset-paginated metadata inspection and client context queries.
+-- supabase-multitenancy v0.4.0 — Strictly scoped context discovery & keyset cursor pagination
+-- Purpose: Keyset-paginated metadata inspection with cross-scope isolation for scopes,
+--          groups, members, invitations, and audit trails.
 -- Dependencies: 006_authorize, 008_rpc_cursor
 
 -- ============================================================================
@@ -821,41 +1266,119 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_uid              uuid := auth.uid();
-  v_after            jsonb;
-  v_items            jsonb;
-  v_next             text;
-  v_last             jsonb;
-  v_after_key        text;
-  v_after_kind       text;
-  v_after_id         uuid;
-  v_after_created_at timestamptz;
+  v_uid                    uuid := auth.uid();
+  v_membership_id          uuid;
+  v_is_owner               boolean := false;
+  v_can_list_all_scopes    boolean := false;
+  v_can_read_all_groups    boolean := false;
+  v_can_read_all_members   boolean := false;
+  v_can_read_own_members   boolean := false;
+  v_can_invite_tenant      boolean := false;
+  v_can_read_all_audit     boolean := false;
+  v_accessible_scopes      uuid[] := '{}'::uuid[];
+  v_member_readable_scopes uuid[] := '{}'::uuid[];
+  v_invite_scopes          uuid[] := '{}'::uuid[];
+  v_visible_member_scopes  uuid[] := '{}'::uuid[];
+  v_after                  jsonb;
+  v_items                  jsonb;
+  v_next                   text;
+  v_last                   jsonb;
+  v_after_key              text;
+  v_after_kind             text;
+  v_after_id               uuid;
+  v_after_created_at       timestamptz;
 begin
   if v_uid is null then
     raise exception 'UNAUTHENTICATED' using errcode = '28000';
   end if;
 
-  if not exists (
-    select 1 from multitenancy.memberships
-    where tenant_id = p_tenant_id and user_id = v_uid and status = 'active'
-  ) then
+  select m.id into v_membership_id
+  from multitenancy.memberships m
+  join multitenancy.tenants t on t.id = m.tenant_id
+  where m.tenant_id = p_tenant_id
+    and m.user_id = v_uid
+    and m.status = 'active'
+    and t.is_active = true;
+
+  if v_membership_id is null then
     raise exception 'FORBIDDEN' using errcode = '42501';
   end if;
+
+  select (t.owner_user_id = v_uid) into v_is_owner
+  from multitenancy.tenants t
+  where t.id = p_tenant_id;
 
   p_limit := least(greatest(coalesce(p_limit, 50), 1), 100);
 
-  if p_section not in ('permissions', 'roles', 'scopes', 'members', 'invitations', 'audit') then
+  if p_section not in ('permissions', 'roles', 'scopes', 'groups', 'members', 'invitations', 'audit') then
     raise exception 'INVALID_INPUT: unknown section %', p_section using errcode = '22P02';
   end if;
 
-  if p_section in ('members', 'invitations')
-     and not multitenancy.has_access(p_tenant_id, 'multitenancy.members.read', null, 'own') then
-    raise exception 'FORBIDDEN' using errcode = '42501';
+  if p_section in ('scopes', 'groups', 'members', 'invitations') and not v_is_owner then
+    select coalesce(array_agg(s), '{}'::uuid[]) into v_accessible_scopes
+    from multitenancy._accessible_scope_ids(p_tenant_id, v_membership_id, null) s;
   end if;
 
-  if p_section = 'audit'
-     and not multitenancy.has_access(p_tenant_id, 'multitenancy.audit.read', null, 'own') then
-    raise exception 'FORBIDDEN' using errcode = '42501';
+  if p_section = 'scopes' then
+    v_can_list_all_scopes := v_is_owner
+      or multitenancy.has_access(p_tenant_id, 'multitenancy.scopes.manage', null, 'own')
+      or multitenancy.has_access(p_tenant_id, 'multitenancy.scopes.read', null, 'all');
+  end if;
+
+  if p_section = 'groups' then
+    v_can_read_all_groups := v_is_owner
+      or multitenancy.has_access(p_tenant_id, 'multitenancy.groups.read', null, 'all')
+      or multitenancy.has_access(p_tenant_id, 'multitenancy.groups.manage', null, 'all');
+  end if;
+
+  if p_section in ('members', 'invitations') then
+    v_can_read_all_members := v_is_owner
+      or multitenancy.has_access(p_tenant_id, 'multitenancy.members.read', null, 'all');
+
+    if not v_can_read_all_members then
+      v_can_read_own_members := multitenancy.has_access(p_tenant_id, 'multitenancy.members.read', null, 'own');
+
+      select coalesce(array_agg(s), '{}'::uuid[]) into v_member_readable_scopes
+      from multitenancy._accessible_scope_ids(p_tenant_id, v_membership_id, 'multitenancy.members.read') s;
+
+      if p_section = 'invitations' then
+        v_can_invite_tenant := multitenancy.has_access(p_tenant_id, 'multitenancy.members.invite', null, 'own');
+        select coalesce(array_agg(s), '{}'::uuid[]) into v_invite_scopes
+        from multitenancy._accessible_scope_ids(p_tenant_id, v_membership_id, 'multitenancy.members.invite') s;
+      end if;
+
+      if p_section = 'members'
+         and not v_can_read_own_members
+         and cardinality(v_member_readable_scopes) = 0 then
+        raise exception 'FORBIDDEN' using errcode = '42501';
+      end if;
+
+      if p_section = 'invitations'
+         and not v_can_read_own_members
+         and not v_can_invite_tenant
+         and cardinality(v_member_readable_scopes) = 0
+         and cardinality(v_invite_scopes) = 0 then
+        raise exception 'FORBIDDEN' using errcode = '42501';
+      end if;
+
+      if v_can_read_own_members or v_can_invite_tenant then
+        select coalesce(array_agg(distinct s), '{}'::uuid[]) into v_visible_member_scopes
+        from unnest(v_accessible_scopes || v_member_readable_scopes || v_invite_scopes) s;
+      else
+        select coalesce(array_agg(distinct s), '{}'::uuid[]) into v_visible_member_scopes
+        from unnest(v_member_readable_scopes || v_invite_scopes) s;
+      end if;
+    end if;
+  end if;
+
+  if p_section = 'audit' then
+    v_can_read_all_audit := v_is_owner
+      or multitenancy.has_access(p_tenant_id, 'multitenancy.audit.read', null, 'all');
+
+    if not v_can_read_all_audit
+       and not multitenancy.has_access(p_tenant_id, 'multitenancy.audit.read', null, 'own') then
+      raise exception 'FORBIDDEN' using errcode = '42501';
+    end if;
   end if;
 
   v_after := multitenancy._cursor_decode(p_tenant_id, p_section, p_cursor);
@@ -911,11 +1434,64 @@ begin
       select coalesce(jsonb_agg(to_jsonb(x) order by x.kind, x.key, x.id), '[]'::jsonb)
       into v_items
       from (
-        select id, kind, key, name
-        from multitenancy.scopes
-        where tenant_id = p_tenant_id
-          and (p_cursor is null or (kind, key, id) > (v_after_kind, v_after_key, v_after_id))
-        order by kind, key, id
+        select s.id, s.parent_scope_id, s.kind, s.key, s.name
+        from multitenancy.scopes s
+        where s.tenant_id = p_tenant_id
+          and (v_can_list_all_scopes or s.id = any(v_accessible_scopes))
+          and (p_cursor is null or (s.kind, s.key, s.id) > (v_after_kind, v_after_key, v_after_id))
+        order by s.kind, s.key, s.id
+        limit p_limit + 1
+      ) x;
+
+    when 'groups' then
+      select coalesce(jsonb_agg(to_jsonb(x) order by x.key, x.id), '[]'::jsonb)
+      into v_items
+      from (
+        select
+          g.id,
+          g.key,
+          g.name,
+          g.metadata,
+          g.created_at,
+          (
+            select count(*)::int
+            from multitenancy.group_members gm2
+            where gm2.tenant_id = p_tenant_id
+              and gm2.group_id = g.id
+              and (gm2.expires_at is null or gm2.expires_at > now())
+          ) as member_count,
+          (
+            select coalesce(
+              jsonb_agg(
+                jsonb_build_object('role_id', ra.role_id, 'scope_id', ra.scope_id, 'expires_at', ra.expires_at)
+              ),
+              '[]'::jsonb
+            )
+            from multitenancy.role_assignments ra
+            where ra.tenant_id = p_tenant_id
+              and ra.group_id = g.id
+              and (ra.expires_at is null or ra.expires_at > now())
+              and (
+                v_can_read_all_groups
+                or ra.scope_id is null
+                or ra.scope_id = any(v_accessible_scopes)
+              )
+          ) as grants
+        from multitenancy.groups g
+        where g.tenant_id = p_tenant_id
+          and (
+            v_can_read_all_groups
+            or exists (
+              select 1
+              from multitenancy.group_members gm
+              where gm.tenant_id = p_tenant_id
+                and gm.group_id = g.id
+                and gm.membership_id = v_membership_id
+                and (gm.expires_at is null or gm.expires_at > now())
+            )
+          )
+          and (p_cursor is null or (g.key, g.id) > (v_after_key, v_after_id))
+        order by g.key, g.id
         limit p_limit + 1
       ) x;
 
@@ -931,15 +1507,50 @@ begin
           mem.created_at,
           (
             select coalesce(
-              jsonb_agg(jsonb_build_object('role_id', ra.role_id, 'scope_id', ra.scope_id)),
+              jsonb_agg(
+                jsonb_build_object('role_id', ra.role_id, 'scope_id', ra.scope_id, 'expires_at', ra.expires_at)
+              ),
               '[]'::jsonb
             )
             from multitenancy.role_assignments ra
-            where ra.membership_id = mem.id
+            where ra.tenant_id = p_tenant_id
+              and ra.membership_id = mem.id
+              and (ra.expires_at is null or ra.expires_at > now())
+              and (
+                v_can_read_all_members
+                or mem.id = v_membership_id
+                or (ra.scope_id is not null and ra.scope_id = any(v_visible_member_scopes))
+              )
           ) as grants
         from multitenancy.memberships mem
         left join multitenancy.profiles prof on prof.user_id = mem.user_id
         where mem.tenant_id = p_tenant_id
+          and (
+            v_can_read_all_members
+            or mem.id = v_membership_id
+            or exists (
+              select 1
+              from multitenancy.role_assignments ra
+              where ra.tenant_id = p_tenant_id
+                and ra.membership_id = mem.id
+                and (ra.expires_at is null or ra.expires_at > now())
+                and ra.scope_id is not null
+                and ra.scope_id = any(v_visible_member_scopes)
+            )
+            or exists (
+              select 1
+              from multitenancy.group_members gm
+              join multitenancy.role_assignments ra
+                on ra.tenant_id = p_tenant_id
+               and ra.group_id = gm.group_id
+              where gm.tenant_id = p_tenant_id
+                and gm.membership_id = mem.id
+                and (gm.expires_at is null or gm.expires_at > now())
+                and (ra.expires_at is null or ra.expires_at > now())
+                and ra.scope_id is not null
+                and ra.scope_id = any(v_visible_member_scopes)
+            )
+          )
           and (p_cursor is null or (mem.created_at, mem.id) > (v_after_created_at, v_after_id))
         order by mem.created_at, mem.id
         limit p_limit + 1
@@ -949,11 +1560,26 @@ begin
       select coalesce(jsonb_agg(to_jsonb(x) order by x.created_at desc, x.id desc), '[]'::jsonb)
       into v_items
       from (
-        select id, email, email_normalized, expires_at, revoked_at, accepted_at, created_at
-        from multitenancy.invitations
-        where tenant_id = p_tenant_id
-          and (p_cursor is null or (created_at, id) < (v_after_created_at, v_after_id))
-        order by created_at desc, id desc
+        select i.id, i.email, i.email_normalized, i.expires_at, i.revoked_at, i.accepted_at, i.created_at
+        from multitenancy.invitations i
+        where i.tenant_id = p_tenant_id
+          and (
+            v_can_read_all_members
+            or i.inviter_user_id = v_uid
+            or (
+              exists (
+                select 1 from multitenancy.invitation_grants ig
+                where ig.invitation_id = i.id
+              )
+              and not exists (
+                select 1 from multitenancy.invitation_grants ig
+                where ig.invitation_id = i.id
+                  and (ig.scope_id is null or not (ig.scope_id = any(v_visible_member_scopes)))
+              )
+            )
+          )
+          and (p_cursor is null or (i.created_at, i.id) < (v_after_created_at, v_after_id))
+        order by i.created_at desc, i.id desc
         limit p_limit + 1
       ) x;
 
@@ -964,6 +1590,7 @@ begin
         select id, actor_user_id, command, entity_type, entity_id, payload, created_at
         from multitenancy.audit_events
         where tenant_id = p_tenant_id
+          and (v_can_read_all_audit or actor_user_id = v_uid)
           and (p_cursor is null or (created_at, id) < (v_after_created_at, v_after_id))
         order by created_at desc, id desc
         limit p_limit + 1
@@ -983,7 +1610,7 @@ begin
       case
         when p_section = 'scopes' then
           jsonb_build_object('kind', v_last->>'kind', 'key', v_last->>'key', 'id', v_last->>'id')
-        when p_section in ('permissions', 'roles') then
+        when p_section in ('permissions', 'roles', 'groups') then
           jsonb_build_object('key', v_last->>'key', 'id', v_last->>'id')
         else
           jsonb_build_object('created_at', v_last->>'created_at', 'id', v_last->>'id')
@@ -1086,8 +1713,8 @@ grant execute on function multitenancy.context(uuid, text, int) to authenticated
 
 -- BEGIN 010_rpc_invitations.sql
 -- 010_rpc_invitations.sql
--- supabase-multitenancy v0.3.0 — Invitation acceptance & preview RPCs
--- Purpose: Token verification, anonymous preview, and atomic acceptance.
+-- supabase-multitenancy v0.4.0 — Invitation acceptance & preview RPCs
+-- Purpose: Token verification, anonymous preview, and atomic acceptance (with expires_at).
 -- Dependencies: 004_invitations, 006_authorize
 
 -- ============================================================================
@@ -1122,7 +1749,7 @@ begin
     t.name as tenant_name,
     t.id as tenant_id,
     (
-      select jsonb_agg(jsonb_build_object('role', r.key, 'scope_id', ig.scope_id))
+      select jsonb_agg(jsonb_build_object('role', r.key, 'scope_id', ig.scope_id, 'expires_at', ig.expires_at))
       from multitenancy.invitation_grants ig
       join multitenancy.roles r on r.id = ig.role_id
       where ig.invitation_id = i.id
@@ -1253,11 +1880,29 @@ begin
   do update set status = 'active', updated_at = now()
   returning id into v_membership_id;
 
-  insert into multitenancy.role_assignments (tenant_id, membership_id, role_id, scope_id)
-  select v_inv.tenant_id, v_membership_id, ig.role_id, ig.scope_id
+  -- Apply scoped grants (upsert preserves permanent grants and extends expirations)
+  insert into multitenancy.role_assignments (tenant_id, membership_id, role_id, scope_id, expires_at)
+  select v_inv.tenant_id, v_membership_id, ig.role_id, ig.scope_id, ig.expires_at
   from multitenancy.invitation_grants ig
   where ig.invitation_id = v_inv.id
-  on conflict do nothing;
+    and ig.scope_id is not null
+  on conflict (membership_id, role_id, scope_id) where membership_id is not null and scope_id is not null
+  do update set expires_at = case
+    when multitenancy.role_assignments.expires_at is null or excluded.expires_at is null then null
+    else greatest(multitenancy.role_assignments.expires_at, excluded.expires_at)
+  end;
+
+  -- Apply tenant-wide grants
+  insert into multitenancy.role_assignments (tenant_id, membership_id, role_id, scope_id, expires_at)
+  select v_inv.tenant_id, v_membership_id, ig.role_id, null, ig.expires_at
+  from multitenancy.invitation_grants ig
+  where ig.invitation_id = v_inv.id
+    and ig.scope_id is null
+  on conflict (membership_id, role_id) where membership_id is not null and scope_id is null
+  do update set expires_at = case
+    when multitenancy.role_assignments.expires_at is null or excluded.expires_at is null then null
+    else greatest(multitenancy.role_assignments.expires_at, excluded.expires_at)
+  end;
 
   update multitenancy.invitations
   set accepted_at = now(),
@@ -1435,8 +2080,9 @@ grant execute on function multitenancy._admin_tenant(uuid, uuid, boolean, text, 
 
 -- BEGIN 012_admin_scope.sql
 -- 012_admin_scope.sql
--- supabase-multitenancy v0.3.0 — Scope administration routines
--- Purpose: Private handlers for creating, updating, and deleting project scopes.
+-- supabase-multitenancy v0.4.0 — Hierarchical scope administration routines
+-- Purpose: Private handlers for creating, updating, moving, and deleting hierarchical scopes
+--          with scoped authorization and dual-parent move checks.
 -- Dependencies: 002_identities, 006_authorize, 011_admin_tenant
 
 -- ============================================================================
@@ -1456,24 +2102,48 @@ security definer
 set search_path = ''
 as $$
 declare
-  v_scope_id uuid;
-  v_result   jsonb;
+  v_scope_id        uuid;
+  v_parent_scope_id uuid;
+  v_result          jsonb;
 begin
-  if not p_is_owner and not multitenancy.authorize(p_tenant_id, 'multitenancy.scopes.manage', null) then
-    raise exception 'FORBIDDEN' using errcode = '42501';
-  end if;
-
   case p_command
     when 'scope.create' then
-      insert into multitenancy.scopes (tenant_id, kind, key, name, metadata)
+      v_parent_scope_id := nullif(p_payload->>'parent_scope_id', '')::uuid;
+
+      if v_parent_scope_id is not null then
+        if not exists (
+          select 1 from multitenancy.scopes
+          where id = v_parent_scope_id and tenant_id = p_tenant_id
+        ) then
+          raise exception 'INVALID_INPUT: parent scope not found in tenant' using errcode = '22P02';
+        end if;
+      end if;
+
+      if not p_is_owner and not multitenancy.has_access(
+        p_tenant_id,
+        'multitenancy.scopes.manage',
+        case when v_parent_scope_id is not null then array[v_parent_scope_id] else null end,
+        'own'
+      ) then
+        raise exception 'FORBIDDEN' using errcode = '42501';
+      end if;
+
+      insert into multitenancy.scopes (tenant_id, parent_scope_id, kind, key, name, metadata)
       values (
         p_tenant_id,
+        v_parent_scope_id,
         p_payload->>'kind',
         p_payload->>'key',
         p_payload->>'name',
         coalesce(p_payload->'metadata', '{}'::jsonb)
       )
-      returning jsonb_build_object('id', id, 'kind', kind, 'key', key, 'name', name) into v_result;
+      returning jsonb_build_object(
+        'id', id,
+        'parent_scope_id', parent_scope_id,
+        'kind', kind,
+        'key', key,
+        'name', name
+      ) into v_result;
 
       perform multitenancy._admin_audit(
         p_tenant_id, p_actor_id, p_command, 'scope', (v_result->>'id'), p_payload
@@ -1483,6 +2153,19 @@ begin
     when 'scope.update' then
       v_scope_id := (p_payload->>'scope_id')::uuid;
 
+      if not exists (
+        select 1 from multitenancy.scopes
+        where id = v_scope_id and tenant_id = p_tenant_id
+      ) then
+        raise exception 'NOT_FOUND' using errcode = '42704';
+      end if;
+
+      if not p_is_owner and not multitenancy.has_access(
+        p_tenant_id, 'multitenancy.scopes.manage', array[v_scope_id], 'own'
+      ) then
+        raise exception 'FORBIDDEN' using errcode = '42501';
+      end if;
+
       update multitenancy.scopes
       set
         name       = coalesce(p_payload->>'name', name),
@@ -1490,11 +2173,64 @@ begin
         updated_at = now()
       where id        = v_scope_id
         and tenant_id = p_tenant_id
-      returning jsonb_build_object('id', id, 'kind', kind, 'key', key, 'name', name) into v_result;
+      returning jsonb_build_object(
+        'id', id,
+        'parent_scope_id', parent_scope_id,
+        'kind', kind,
+        'key', key,
+        'name', name
+      ) into v_result;
 
-      if v_result is null then
+      perform multitenancy._admin_audit(
+        p_tenant_id, p_actor_id, p_command, 'scope', v_scope_id::text, p_payload
+      );
+      return v_result;
+
+    when 'scope.move' then
+      v_scope_id        := (p_payload->>'scope_id')::uuid;
+      v_parent_scope_id := nullif(p_payload->>'parent_scope_id', '')::uuid;
+
+      if not exists (
+        select 1 from multitenancy.scopes
+        where id = v_scope_id and tenant_id = p_tenant_id
+      ) then
         raise exception 'NOT_FOUND' using errcode = '42704';
       end if;
+
+      if v_parent_scope_id is not null and not exists (
+        select 1 from multitenancy.scopes
+        where id = v_parent_scope_id and tenant_id = p_tenant_id
+      ) then
+        raise exception 'INVALID_INPUT: target parent scope not found in tenant' using errcode = '22P02';
+      end if;
+
+      -- Dual-parent anti-escalation: actor must hold scopes.manage('all') on BOTH
+      -- the scope being moved AND the target destination parent (or tenant root if null).
+      if not p_is_owner then
+        if not multitenancy.has_access(p_tenant_id, 'multitenancy.scopes.manage', array[v_scope_id], 'all')
+           or not multitenancy.has_access(
+             p_tenant_id,
+             'multitenancy.scopes.manage',
+             case when v_parent_scope_id is not null then array[v_parent_scope_id] else null end,
+             'all'
+           ) then
+          raise exception 'FORBIDDEN' using errcode = '42501';
+        end if;
+      end if;
+
+      update multitenancy.scopes
+      set
+        parent_scope_id = v_parent_scope_id,
+        updated_at      = now()
+      where id        = v_scope_id
+        and tenant_id = p_tenant_id
+      returning jsonb_build_object(
+        'id', id,
+        'parent_scope_id', parent_scope_id,
+        'kind', kind,
+        'key', key,
+        'name', name
+      ) into v_result;
 
       perform multitenancy._admin_audit(
         p_tenant_id, p_actor_id, p_command, 'scope', v_scope_id::text, p_payload
@@ -1503,6 +2239,26 @@ begin
 
     when 'scope.delete' then
       v_scope_id := (p_payload->>'scope_id')::uuid;
+
+      if not exists (
+        select 1 from multitenancy.scopes
+        where id = v_scope_id and tenant_id = p_tenant_id
+      ) then
+        raise exception 'NOT_FOUND' using errcode = '42704';
+      end if;
+
+      if not p_is_owner and not multitenancy.has_access(
+        p_tenant_id, 'multitenancy.scopes.manage', array[v_scope_id], 'all'
+      ) then
+        raise exception 'FORBIDDEN' using errcode = '42501';
+      end if;
+
+      if exists (
+        select 1 from multitenancy.scopes
+        where tenant_id = p_tenant_id and parent_scope_id = v_scope_id
+      ) then
+        raise exception 'CONFLICT: scope has child scopes' using errcode = '23505';
+      end if;
 
       if exists (
         select 1 from multitenancy.role_assignments where scope_id = v_scope_id
@@ -1513,10 +2269,6 @@ begin
       delete from multitenancy.scopes
       where id        = v_scope_id
         and tenant_id = p_tenant_id;
-
-      if not found then
-        raise exception 'NOT_FOUND' using errcode = '42704';
-      end if;
 
       perform multitenancy._admin_audit(
         p_tenant_id, p_actor_id, p_command, 'scope', v_scope_id::text
@@ -1535,8 +2287,9 @@ grant execute on function multitenancy._admin_scope(uuid, uuid, boolean, text, j
 
 -- BEGIN 013_admin_member.sql
 -- 013_admin_member.sql
--- supabase-multitenancy v0.3.0 — Member administration routines
--- Purpose: Private handlers for member grants, suspension, reactivation, and removal.
+-- supabase-multitenancy v0.4.0 — Member administration routines
+-- Purpose: Private handlers for tenant-wide set_grants, atomic scoped add_grant/remove_grant,
+--          suspension, reactivation, and removal.
 -- Dependencies: 003_rbac, 006_authorize, 011_admin_tenant
 
 -- ============================================================================
@@ -1559,6 +2312,10 @@ declare
   v_membership_id  uuid := (p_payload->>'membership_id')::uuid;
   v_member_user_id uuid;
   v_owner_user_id  uuid;
+  v_role_id        uuid;
+  v_role_tenant_id uuid;
+  v_scope_id       uuid;
+  v_expires_at     timestamptz;
 begin
   select user_id into v_member_user_id
   from multitenancy.memberships
@@ -1587,8 +2344,10 @@ begin
         raise exception 'FORBIDDEN: cannot modify owner grants' using errcode = '42501';
       end if;
 
+      -- Full-replace set_grants requires tenant-wide members.manage('all') so scoped managers
+      -- cannot wipe grants belonging to other scopes. Use member.add_grant / remove_grant for scoped ops.
       if not p_is_owner then
-        if not multitenancy.authorize(p_tenant_id, 'multitenancy.members.manage', null) then
+        if not multitenancy.has_access(p_tenant_id, 'multitenancy.members.manage', null, 'all') then
           raise exception 'FORBIDDEN' using errcode = '42501';
         end if;
 
@@ -1615,12 +2374,13 @@ begin
 
       delete from multitenancy.role_assignments where membership_id = v_membership_id;
 
-      insert into multitenancy.role_assignments (tenant_id, membership_id, role_id, scope_id)
+      insert into multitenancy.role_assignments (tenant_id, membership_id, role_id, scope_id, expires_at)
       select
         p_tenant_id,
         v_membership_id,
         r.id,
-        nullif(g->>'scope_id', '')::uuid
+        nullif(g->>'scope_id', '')::uuid,
+        nullif(g->>'expires_at', '')::timestamptz
       from jsonb_array_elements(coalesce(p_payload->'grants', '[]'::jsonb)) g
       join multitenancy.roles r on (
         r.id = nullif(g->>'role_id', '')::uuid
@@ -1633,8 +2393,133 @@ begin
       );
       return jsonb_build_object('membership_id', v_membership_id, 'grants', p_payload->'grants');
 
+    when 'member.add_grant' then
+      if v_member_user_id = v_owner_user_id then
+        raise exception 'FORBIDDEN: cannot modify owner grants' using errcode = '42501';
+      end if;
+
+      v_scope_id   := nullif(p_payload->>'scope_id', '')::uuid;
+      v_expires_at := nullif(p_payload->>'expires_at', '')::timestamptz;
+
+      select id, tenant_id into v_role_id, v_role_tenant_id
+      from multitenancy.roles
+      where (id = nullif(p_payload->>'role_id', '')::uuid or key = nullif(p_payload->>'role_key', ''))
+        and (tenant_id is null or tenant_id = p_tenant_id)
+      limit 1;
+
+      if v_role_id is null then
+        raise exception 'INVALID_INPUT: role does not exist' using errcode = '22P02';
+      end if;
+
+      if not p_is_owner then
+        if not multitenancy.has_access(
+          p_tenant_id,
+          'multitenancy.members.manage',
+          case when v_scope_id is not null then array[v_scope_id] else null end,
+          'own'
+        ) then
+          raise exception 'FORBIDDEN' using errcode = '42501';
+        end if;
+
+        if exists (
+          select 1
+          from multitenancy.role_permissions rp
+          join multitenancy.permissions perm on perm.id = rp.permission_id
+          where rp.role_id = v_role_id
+            and not multitenancy.has_access(
+              p_tenant_id,
+              perm.key,
+              case when v_scope_id is not null then array[v_scope_id] else null end,
+              rp.access_level
+            )
+        ) then
+          raise exception 'ROLE_ESCALATION' using errcode = '42501';
+        end if;
+      end if;
+
+      if v_scope_id is not null then
+        insert into multitenancy.role_assignments (tenant_id, membership_id, role_id, scope_id, expires_at)
+        values (p_tenant_id, v_membership_id, v_role_id, v_scope_id, v_expires_at)
+        on conflict (membership_id, role_id, scope_id) where membership_id is not null and scope_id is not null
+        do update set expires_at = excluded.expires_at;
+      else
+        insert into multitenancy.role_assignments (tenant_id, membership_id, role_id, scope_id, expires_at)
+        values (p_tenant_id, v_membership_id, v_role_id, null, v_expires_at)
+        on conflict (membership_id, role_id) where membership_id is not null and scope_id is null
+        do update set expires_at = excluded.expires_at;
+      end if;
+
+      perform multitenancy._admin_audit(
+        p_tenant_id, p_actor_id, p_command, 'membership', v_membership_id::text, p_payload
+      );
+      return jsonb_build_object(
+        'membership_id', v_membership_id,
+        'role_id', v_role_id,
+        'scope_id', v_scope_id,
+        'expires_at', v_expires_at
+      );
+
+    when 'member.remove_grant' then
+      if v_member_user_id = v_owner_user_id then
+        raise exception 'FORBIDDEN: cannot modify owner grants' using errcode = '42501';
+      end if;
+
+      v_scope_id := nullif(p_payload->>'scope_id', '')::uuid;
+
+      select id, tenant_id into v_role_id, v_role_tenant_id
+      from multitenancy.roles
+      where (id = nullif(p_payload->>'role_id', '')::uuid or key = nullif(p_payload->>'role_key', ''))
+        and (tenant_id is null or tenant_id = p_tenant_id)
+      limit 1;
+
+      if v_role_id is null then
+        raise exception 'INVALID_INPUT: role does not exist' using errcode = '22P02';
+      end if;
+
+      if not p_is_owner then
+        if not multitenancy.has_access(
+          p_tenant_id,
+          'multitenancy.members.manage',
+          case when v_scope_id is not null then array[v_scope_id] else null end,
+          'own'
+        ) then
+          raise exception 'FORBIDDEN' using errcode = '42501';
+        end if;
+
+        if exists (
+          select 1
+          from multitenancy.role_permissions rp
+          join multitenancy.permissions perm on perm.id = rp.permission_id
+          where rp.role_id = v_role_id
+            and not multitenancy.has_access(
+              p_tenant_id,
+              perm.key,
+              case when v_scope_id is not null then array[v_scope_id] else null end,
+              rp.access_level
+            )
+        ) then
+          raise exception 'ROLE_ESCALATION' using errcode = '42501';
+        end if;
+      end if;
+
+      delete from multitenancy.role_assignments
+      where tenant_id = p_tenant_id
+        and membership_id = v_membership_id
+        and role_id = v_role_id
+        and scope_id is not distinct from v_scope_id;
+
+      perform multitenancy._admin_audit(
+        p_tenant_id, p_actor_id, p_command, 'membership', v_membership_id::text, p_payload
+      );
+      return jsonb_build_object(
+        'membership_id', v_membership_id,
+        'role_id', v_role_id,
+        'scope_id', v_scope_id,
+        'removed', true
+      );
+
     when 'member.suspend' then
-      if not p_is_owner and not multitenancy.authorize(p_tenant_id, 'multitenancy.members.manage', null) then
+      if not p_is_owner and not multitenancy.has_access(p_tenant_id, 'multitenancy.members.manage', null, 'all') then
         raise exception 'FORBIDDEN' using errcode = '42501';
       end if;
 
@@ -1659,7 +2544,7 @@ begin
       return jsonb_build_object('membership_id', v_membership_id, 'status', 'suspended');
 
     when 'member.reactivate' then
-      if not p_is_owner and not multitenancy.authorize(p_tenant_id, 'multitenancy.members.manage', null) then
+      if not p_is_owner and not multitenancy.has_access(p_tenant_id, 'multitenancy.members.manage', null, 'all') then
         raise exception 'FORBIDDEN' using errcode = '42501';
       end if;
 
@@ -1680,7 +2565,7 @@ begin
       return jsonb_build_object('membership_id', v_membership_id, 'status', 'active');
 
     when 'member.remove' then
-      if not p_is_owner and not multitenancy.authorize(p_tenant_id, 'multitenancy.members.manage', null) then
+      if not p_is_owner and not multitenancy.has_access(p_tenant_id, 'multitenancy.members.manage', null, 'all') then
         raise exception 'FORBIDDEN' using errcode = '42501';
       end if;
 
@@ -1699,6 +2584,7 @@ begin
         raise exception 'NOT_FOUND' using errcode = '42704';
       end if;
 
+      delete from multitenancy.group_members where membership_id = v_membership_id;
       delete from multitenancy.role_assignments where membership_id = v_membership_id;
 
       perform multitenancy._admin_audit(
@@ -1718,8 +2604,9 @@ grant execute on function multitenancy._admin_member(uuid, uuid, boolean, text, 
 
 -- BEGIN 014_admin_invitation.sql
 -- 014_admin_invitation.sql
--- supabase-multitenancy v0.3.0 — Invitation administration routines
--- Purpose: Private handlers for creating, resending, and revoking invitations.
+-- supabase-multitenancy v0.4.0 — Scoped invitation administration routines
+-- Purpose: Private handlers for creating, resending, and revoking invitations with
+--          per-scope inviter authorization, time-bound grants, and cross-scope isolation.
 -- Dependencies: 004_invitations, 006_authorize, 011_admin_tenant
 
 -- ============================================================================
@@ -1740,25 +2627,48 @@ set search_path = ''
 as $$
 declare
   v_invitation_id uuid;
+  v_inviter_id    uuid;
   v_email         text;
   v_email_norm    text;
   v_raw_token     text;
   v_token_hash    text;
   v_expires_at    timestamptz;
   v_ttl           int;
+  v_grants        jsonb;
 begin
-  if not p_is_owner and not multitenancy.authorize(p_tenant_id, 'multitenancy.members.invite', null) then
-    raise exception 'FORBIDDEN' using errcode = '42501';
-  end if;
-
   case p_command
     when 'invitation.create' then
+      v_grants := coalesce(p_payload->'grants', '[]'::jsonb);
+
       if exists (
         select 1
-        from jsonb_array_elements(coalesce(p_payload->'grants', '[]'::jsonb)) g
+        from jsonb_array_elements(v_grants) g
         where (nullif(g->>'role_id', '') is null) = (nullif(g->>'role_key', '') is null)
       ) then
         raise exception 'INVALID_INPUT: exactly one of role_id or role_key is required' using errcode = '22P02';
+      end if;
+
+      -- Per-scope invite authorization:
+      -- Empty grants require tenant-wide members.invite; scoped grants require members.invite on EVERY target scope.
+      if not p_is_owner then
+        if jsonb_array_length(v_grants) = 0 then
+          if not multitenancy.authorize(p_tenant_id, 'multitenancy.members.invite', null) then
+            raise exception 'FORBIDDEN' using errcode = '42501';
+          end if;
+        else
+          if exists (
+            select 1
+            from jsonb_array_elements(v_grants) g
+            where not multitenancy.has_access(
+              p_tenant_id,
+              'multitenancy.members.invite',
+              case when nullif(g->>'scope_id', '') is not null then array[(g->>'scope_id')::uuid] else null end,
+              'own'
+            )
+          ) then
+            raise exception 'FORBIDDEN' using errcode = '42501';
+          end if;
+        end if;
       end if;
 
       v_email := p_payload->>'email';
@@ -1797,12 +2707,13 @@ begin
       )
       returning id into v_invitation_id;
 
-      insert into multitenancy.invitation_grants (invitation_id, role_id, scope_id)
+      insert into multitenancy.invitation_grants (invitation_id, role_id, scope_id, expires_at)
       select
         v_invitation_id,
         r.id,
-        nullif(g->>'scope_id', '')::uuid
-      from jsonb_array_elements(coalesce(p_payload->'grants', '[]'::jsonb)) g
+        nullif(g->>'scope_id', '')::uuid,
+        nullif(g->>'expires_at', '')::timestamptz
+      from jsonb_array_elements(v_grants) g
       join multitenancy.roles r on (
         r.id = nullif(g->>'role_id', '')::uuid
         or r.key = nullif(g->>'role_key', '')
@@ -1845,6 +2756,33 @@ begin
     when 'invitation.resend' then
       v_invitation_id := (p_payload->>'invitation_id')::uuid;
 
+      select inviter_user_id into v_inviter_id
+      from multitenancy.invitations
+      where id          = v_invitation_id
+        and tenant_id   = p_tenant_id
+        and accepted_at is null;
+
+      if not found then
+        raise exception 'NOT_FOUND' using errcode = '42704';
+      end if;
+
+      if not p_is_owner and not multitenancy.has_access(p_tenant_id, 'multitenancy.members.invite', null, 'all') then
+        if v_inviter_id is distinct from p_actor_id
+           or exists (
+             select 1
+             from multitenancy.invitation_grants ig
+             where ig.invitation_id = v_invitation_id
+               and not multitenancy.has_access(
+                 p_tenant_id,
+                 'multitenancy.members.invite',
+                 case when ig.scope_id is not null then array[ig.scope_id] else null end,
+                 'own'
+               )
+           ) then
+          raise exception 'FORBIDDEN' using errcode = '42501';
+        end if;
+      end if;
+
       select invitation_ttl_hours into v_ttl from multitenancy.settings where id = 1;
       v_expires_at := now() + (v_ttl || ' hours')::interval;
 
@@ -1863,10 +2801,6 @@ begin
         and accepted_at is null
       returning email into v_email;
 
-      if not found then
-        raise exception 'NOT_FOUND' using errcode = '42704';
-      end if;
-
       perform multitenancy._admin_audit(
         p_tenant_id, p_actor_id, p_command, 'invitation', v_invitation_id::text,
         jsonb_build_object('expires_at', v_expires_at)
@@ -1881,10 +2815,8 @@ begin
     when 'invitation.revoke' then
       v_invitation_id := (p_payload->>'invitation_id')::uuid;
 
-      update multitenancy.invitations
-      set
-        revoked_at = now(),
-        updated_at = now()
+      select inviter_user_id into v_inviter_id
+      from multitenancy.invitations
       where id          = v_invitation_id
         and tenant_id   = p_tenant_id
         and accepted_at is null;
@@ -1892,6 +2824,31 @@ begin
       if not found then
         raise exception 'NOT_FOUND' using errcode = '42704';
       end if;
+
+      if not p_is_owner and not multitenancy.has_access(p_tenant_id, 'multitenancy.members.invite', null, 'all') then
+        if v_inviter_id is distinct from p_actor_id
+           or exists (
+             select 1
+             from multitenancy.invitation_grants ig
+             where ig.invitation_id = v_invitation_id
+               and not multitenancy.has_access(
+                 p_tenant_id,
+                 'multitenancy.members.invite',
+                 case when ig.scope_id is not null then array[ig.scope_id] else null end,
+                 'own'
+               )
+           ) then
+          raise exception 'FORBIDDEN' using errcode = '42501';
+        end if;
+      end if;
+
+      update multitenancy.invitations
+      set
+        revoked_at = now(),
+        updated_at = now()
+      where id          = v_invitation_id
+        and tenant_id   = p_tenant_id
+        and accepted_at is null;
 
       perform multitenancy._admin_audit(
         p_tenant_id, p_actor_id, p_command, 'invitation', v_invitation_id::text
@@ -1909,11 +2866,371 @@ revoke all on function multitenancy._admin_invitation(uuid, uuid, boolean, text,
 grant execute on function multitenancy._admin_invitation(uuid, uuid, boolean, text, jsonb) to service_role;
 -- END 014_admin_invitation.sql
 
--- BEGIN 015_admin_router.sql
--- 015_admin_router.sql
--- supabase-multitenancy v0.3.0 — Central administrative dispatcher & grant validation
+-- BEGIN 015_admin_group.sql
+-- 015_admin_group.sql
+-- supabase-multitenancy v0.4.0 — Group / Team administration routines
+-- Purpose: Private handlers for groups, group memberships, and group grants
+--          with strict anti-escalation on BOTH group.add_grant AND group.add_member.
+-- Dependencies: 002_identities, 003_rbac, 006_authorize, 011_admin_tenant
+
+-- ============================================================================
+-- DOMAIN HANDLER: GROUP
+-- ============================================================================
+
+create or replace function multitenancy._admin_group(
+  p_actor_id  uuid,
+  p_tenant_id uuid,
+  p_is_owner  boolean,
+  p_command   text,
+  p_payload   jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = ''
+as $$
+declare
+  v_group_id      uuid;
+  v_membership_id uuid;
+  v_role_id       uuid;
+  v_scope_id      uuid;
+  v_expires_at    timestamptz;
+  v_result        jsonb;
+begin
+  case p_command
+    when 'group.create' then
+      if not p_is_owner and not multitenancy.has_access(p_tenant_id, 'multitenancy.groups.manage', null, 'own') then
+        raise exception 'FORBIDDEN' using errcode = '42501';
+      end if;
+
+      insert into multitenancy.groups (tenant_id, key, name, metadata)
+      values (
+        p_tenant_id,
+        p_payload->>'key',
+        p_payload->>'name',
+        coalesce(p_payload->'metadata', '{}'::jsonb)
+      )
+      returning jsonb_build_object('id', id, 'key', key, 'name', name, 'metadata', metadata) into v_result;
+
+      perform multitenancy._admin_audit(
+        p_tenant_id, p_actor_id, p_command, 'group', (v_result->>'id'), p_payload
+      );
+      return v_result;
+
+    when 'group.update' then
+      v_group_id := (p_payload->>'group_id')::uuid;
+
+      if not p_is_owner and not multitenancy.has_access(p_tenant_id, 'multitenancy.groups.manage', null, 'all') then
+        raise exception 'FORBIDDEN' using errcode = '42501';
+      end if;
+
+      update multitenancy.groups
+      set
+        name       = coalesce(p_payload->>'name', name),
+        metadata   = coalesce(p_payload->'metadata', metadata),
+        updated_at = now()
+      where id = v_group_id
+        and tenant_id = p_tenant_id
+      returning jsonb_build_object('id', id, 'key', key, 'name', name, 'metadata', metadata) into v_result;
+
+      if v_result is null then
+        raise exception 'NOT_FOUND' using errcode = '42704';
+      end if;
+
+      perform multitenancy._admin_audit(
+        p_tenant_id, p_actor_id, p_command, 'group', v_group_id::text, p_payload
+      );
+      return v_result;
+
+    when 'group.delete' then
+      v_group_id := (p_payload->>'group_id')::uuid;
+
+      if not p_is_owner and not multitenancy.has_access(p_tenant_id, 'multitenancy.groups.manage', null, 'all') then
+        raise exception 'FORBIDDEN' using errcode = '42501';
+      end if;
+
+      if exists (
+        select 1 from multitenancy.role_assignments
+        where tenant_id = p_tenant_id and group_id = v_group_id
+      ) then
+        raise exception 'CONFLICT: group in use by assignments' using errcode = '23505';
+      end if;
+
+      delete from multitenancy.groups
+      where id = v_group_id
+        and tenant_id = p_tenant_id;
+
+      if not found then
+        raise exception 'NOT_FOUND' using errcode = '42704';
+      end if;
+
+      perform multitenancy._admin_audit(
+        p_tenant_id, p_actor_id, p_command, 'group', v_group_id::text
+      );
+      return jsonb_build_object('deleted', true);
+
+    when 'group.add_member' then
+      v_group_id      := (p_payload->>'group_id')::uuid;
+      v_membership_id := (p_payload->>'membership_id')::uuid;
+      v_expires_at    := nullif(p_payload->>'expires_at', '')::timestamptz;
+
+      if not exists (
+        select 1 from multitenancy.groups where id = v_group_id and tenant_id = p_tenant_id
+      ) then
+        raise exception 'NOT_FOUND: group not found' using errcode = '42704';
+      end if;
+
+      if not exists (
+        select 1 from multitenancy.memberships
+        where id = v_membership_id and tenant_id = p_tenant_id and status = 'active'
+      ) then
+        raise exception 'NOT_FOUND: active membership not found' using errcode = '42704';
+      end if;
+
+      if not p_is_owner then
+        if not multitenancy.has_access(p_tenant_id, 'multitenancy.groups.manage', null, 'own') then
+          raise exception 'FORBIDDEN' using errcode = '42501';
+        end if;
+
+        -- Anti-escalation on group membership: actor MUST personally hold >= every
+        -- permission & scope currently granted to this group.
+        if exists (
+          select 1
+          from multitenancy.role_assignments ra
+          join multitenancy.role_permissions rp on rp.role_id = ra.role_id
+          join multitenancy.permissions perm on perm.id = rp.permission_id
+          where ra.tenant_id = p_tenant_id
+            and ra.group_id = v_group_id
+            and (ra.expires_at is null or ra.expires_at > now())
+            and not multitenancy.has_access(
+              p_tenant_id,
+              perm.key,
+              case when ra.scope_id is not null then array[ra.scope_id] else null end,
+              rp.access_level
+            )
+        ) then
+          raise exception 'ROLE_ESCALATION' using errcode = '42501';
+        end if;
+      end if;
+
+      insert into multitenancy.group_members (tenant_id, group_id, membership_id, expires_at)
+      values (p_tenant_id, v_group_id, v_membership_id, v_expires_at)
+      on conflict (group_id, membership_id)
+      do update set expires_at = excluded.expires_at;
+
+      perform multitenancy._admin_audit(
+        p_tenant_id, p_actor_id, p_command, 'group', v_group_id::text, p_payload
+      );
+      return jsonb_build_object(
+        'group_id', v_group_id,
+        'membership_id', v_membership_id,
+        'expires_at', v_expires_at
+      );
+
+    when 'group.remove_member' then
+      v_group_id      := (p_payload->>'group_id')::uuid;
+      v_membership_id := (p_payload->>'membership_id')::uuid;
+
+      if not exists (
+        select 1 from multitenancy.groups where id = v_group_id and tenant_id = p_tenant_id
+      ) then
+        raise exception 'NOT_FOUND: group not found' using errcode = '42704';
+      end if;
+
+      if not p_is_owner then
+        if not multitenancy.has_access(p_tenant_id, 'multitenancy.groups.manage', null, 'own') then
+          raise exception 'FORBIDDEN' using errcode = '42501';
+        end if;
+
+        if exists (
+          select 1
+          from multitenancy.role_assignments ra
+          join multitenancy.role_permissions rp on rp.role_id = ra.role_id
+          join multitenancy.permissions perm on perm.id = rp.permission_id
+          where ra.tenant_id = p_tenant_id
+            and ra.group_id = v_group_id
+            and (ra.expires_at is null or ra.expires_at > now())
+            and not multitenancy.has_access(
+              p_tenant_id,
+              perm.key,
+              case when ra.scope_id is not null then array[ra.scope_id] else null end,
+              rp.access_level
+            )
+        ) then
+          raise exception 'ROLE_ESCALATION' using errcode = '42501';
+        end if;
+      end if;
+
+      delete from multitenancy.group_members
+      where tenant_id = p_tenant_id
+        and group_id = v_group_id
+        and membership_id = v_membership_id;
+
+      perform multitenancy._admin_audit(
+        p_tenant_id, p_actor_id, p_command, 'group', v_group_id::text, p_payload
+      );
+      return jsonb_build_object(
+        'group_id', v_group_id,
+        'membership_id', v_membership_id,
+        'removed', true
+      );
+
+    when 'group.add_grant' then
+      v_group_id   := (p_payload->>'group_id')::uuid;
+      v_scope_id   := nullif(p_payload->>'scope_id', '')::uuid;
+      v_expires_at := nullif(p_payload->>'expires_at', '')::timestamptz;
+
+      if not exists (
+        select 1 from multitenancy.groups where id = v_group_id and tenant_id = p_tenant_id
+      ) then
+        raise exception 'NOT_FOUND: group not found' using errcode = '42704';
+      end if;
+
+      select id into v_role_id
+      from multitenancy.roles
+      where (id = nullif(p_payload->>'role_id', '')::uuid or key = nullif(p_payload->>'role_key', ''))
+        and (tenant_id is null or tenant_id = p_tenant_id)
+      limit 1;
+
+      if v_role_id is null then
+        raise exception 'INVALID_INPUT: role does not exist' using errcode = '22P02';
+      end if;
+
+      if not p_is_owner then
+        if not multitenancy.has_access(
+          p_tenant_id,
+          'multitenancy.groups.manage',
+          case when v_scope_id is not null then array[v_scope_id] else null end,
+          'own'
+        ) and not multitenancy.has_access(
+          p_tenant_id,
+          'multitenancy.members.manage',
+          case when v_scope_id is not null then array[v_scope_id] else null end,
+          'own'
+        ) then
+          raise exception 'FORBIDDEN' using errcode = '42501';
+        end if;
+
+        if exists (
+          select 1
+          from multitenancy.role_permissions rp
+          join multitenancy.permissions perm on perm.id = rp.permission_id
+          where rp.role_id = v_role_id
+            and not multitenancy.has_access(
+              p_tenant_id,
+              perm.key,
+              case when v_scope_id is not null then array[v_scope_id] else null end,
+              rp.access_level
+            )
+        ) then
+          raise exception 'ROLE_ESCALATION' using errcode = '42501';
+        end if;
+      end if;
+
+      if v_scope_id is not null then
+        insert into multitenancy.role_assignments (tenant_id, group_id, role_id, scope_id, expires_at)
+        values (p_tenant_id, v_group_id, v_role_id, v_scope_id, v_expires_at)
+        on conflict (group_id, role_id, scope_id) where group_id is not null and scope_id is not null
+        do update set expires_at = excluded.expires_at;
+      else
+        insert into multitenancy.role_assignments (tenant_id, group_id, role_id, scope_id, expires_at)
+        values (p_tenant_id, v_group_id, v_role_id, null, v_expires_at)
+        on conflict (group_id, role_id) where group_id is not null and scope_id is null
+        do update set expires_at = excluded.expires_at;
+      end if;
+
+      perform multitenancy._admin_audit(
+        p_tenant_id, p_actor_id, p_command, 'group', v_group_id::text, p_payload
+      );
+      return jsonb_build_object(
+        'group_id', v_group_id,
+        'role_id', v_role_id,
+        'scope_id', v_scope_id,
+        'expires_at', v_expires_at
+      );
+
+    when 'group.remove_grant' then
+      v_group_id := (p_payload->>'group_id')::uuid;
+      v_scope_id := nullif(p_payload->>'scope_id', '')::uuid;
+
+      if not exists (
+        select 1 from multitenancy.groups where id = v_group_id and tenant_id = p_tenant_id
+      ) then
+        raise exception 'NOT_FOUND: group not found' using errcode = '42704';
+      end if;
+
+      select id into v_role_id
+      from multitenancy.roles
+      where (id = nullif(p_payload->>'role_id', '')::uuid or key = nullif(p_payload->>'role_key', ''))
+        and (tenant_id is null or tenant_id = p_tenant_id)
+      limit 1;
+
+      if v_role_id is null then
+        raise exception 'INVALID_INPUT: role does not exist' using errcode = '22P02';
+      end if;
+
+      if not p_is_owner then
+        if not multitenancy.has_access(
+          p_tenant_id,
+          'multitenancy.groups.manage',
+          case when v_scope_id is not null then array[v_scope_id] else null end,
+          'own'
+        ) and not multitenancy.has_access(
+          p_tenant_id,
+          'multitenancy.members.manage',
+          case when v_scope_id is not null then array[v_scope_id] else null end,
+          'own'
+        ) then
+          raise exception 'FORBIDDEN' using errcode = '42501';
+        end if;
+
+        if exists (
+          select 1
+          from multitenancy.role_permissions rp
+          join multitenancy.permissions perm on perm.id = rp.permission_id
+          where rp.role_id = v_role_id
+            and not multitenancy.has_access(
+              p_tenant_id,
+              perm.key,
+              case when v_scope_id is not null then array[v_scope_id] else null end,
+              rp.access_level
+            )
+        ) then
+          raise exception 'ROLE_ESCALATION' using errcode = '42501';
+        end if;
+      end if;
+
+      delete from multitenancy.role_assignments
+      where tenant_id = p_tenant_id
+        and group_id = v_group_id
+        and role_id = v_role_id
+        and scope_id is not distinct from v_scope_id;
+
+      perform multitenancy._admin_audit(
+        p_tenant_id, p_actor_id, p_command, 'group', v_group_id::text, p_payload
+      );
+      return jsonb_build_object(
+        'group_id', v_group_id,
+        'role_id', v_role_id,
+        'scope_id', v_scope_id,
+        'removed', true
+      );
+
+    else
+      raise exception 'INVALID_INPUT: unknown command %', p_command using errcode = '22P02';
+  end case;
+end;
+$$;
+
+revoke all on function multitenancy._admin_group(uuid, uuid, boolean, text, jsonb) from public, anon, authenticated;
+grant execute on function multitenancy._admin_group(uuid, uuid, boolean, text, jsonb) to service_role;
+-- END 015_admin_group.sql
+
+-- BEGIN 016_admin_router.sql
+-- 016_admin_router.sql
+-- supabase-multitenancy v0.4.0 — Central administrative dispatcher & grant validation
 -- Purpose: Unified admin router with strict pre-validation and role mutation restrictions.
--- Dependencies: 006_authorize, 011_admin_tenant, 012_admin_scope, 013_admin_member, 014_admin_invitation
+-- Dependencies: 006_authorize, 011_admin_tenant, 012_admin_scope, 013_admin_member, 014_admin_invitation, 015_admin_group
 
 drop function if exists public.multitenancy_admin(uuid, text, jsonb);
 
@@ -1985,6 +3302,14 @@ begin
         raise exception 'INVALID_INPUT: scope belongs to another tenant' using errcode = '22P02';
       end if;
     end if;
+
+    if nullif(g->>'expires_at', '') is not null then
+      begin
+        perform (g->>'expires_at')::timestamptz;
+      exception when invalid_datetime_format or datetime_field_overflow or invalid_text_representation then
+        raise exception 'INVALID_INPUT: expires_at must be a valid ISO-8601 timestamp' using errcode = '22P02';
+      end;
+    end if;
   end loop;
 end;
 $$;
@@ -2040,6 +3365,8 @@ begin
 
   if p_command in ('member.set_grants', 'invitation.create') then
     perform multitenancy.validate_grants(p_tenant_id, p_payload->'grants');
+  elsif p_command in ('member.add_grant', 'member.remove_grant', 'group.add_grant', 'group.remove_grant') then
+    perform multitenancy.validate_grants(p_tenant_id, jsonb_build_array(p_payload));
   end if;
 
   case split_part(p_command, '.', 1)
@@ -2063,6 +3390,11 @@ begin
         v_uid, p_tenant_id, v_is_owner, p_command, p_payload
       );
 
+    when 'group' then
+      v_data := multitenancy._admin_group(
+        v_uid, p_tenant_id, v_is_owner, p_command, p_payload
+      );
+
     else
       raise exception 'INVALID_INPUT: unknown command %', p_command using errcode = '22P02';
   end case;
@@ -2076,13 +3408,13 @@ $$;
 
 revoke all on function multitenancy.admin(uuid, text, jsonb) from public, anon;
 grant execute on function multitenancy.admin(uuid, text, jsonb) to authenticated, service_role;
--- END 015_admin_router.sql
+-- END 016_admin_router.sql
 
--- BEGIN 016_api_boundary.sql
--- 016_api_boundary.sql
--- supabase-multitenancy v0.3.0 — API Boundary, schema lockdown & wrappers
+-- BEGIN 017_api_boundary.sql
+-- 017_api_boundary.sql
+-- supabase-multitenancy v0.4.0 — API Boundary, schema lockdown & wrappers
 -- Purpose: Expose public `api` routines and strictly lock down internal `multitenancy` schema.
--- Dependencies: 001_base through 015_admin_router
+-- Dependencies: 001_base through 016_admin_router
 
 -- ============================================================================
 -- 1. SCHEMA LOCKDOWN
@@ -2120,6 +3452,21 @@ as $$
   select multitenancy.access_level($1, $2, $3);
 $$;
 
+-- RLS helper: disjunctive (OR) multi-scope access level ('none', 'own', 'all')
+create or replace function api.access_level_any(
+  p_tenant_id      uuid,
+  p_permission_key text,
+  p_scope_ids      uuid[] default null
+)
+returns text
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select multitenancy.access_level_any($1, $2, $3);
+$$;
+
 -- RLS helper: boolean check for required access level ('own' or 'all')
 create or replace function api.has_access(
   p_tenant_id      uuid,
@@ -2134,6 +3481,22 @@ security definer
 set search_path = ''
 as $$
   select multitenancy.has_access($1, $2, $3, $4);
+$$;
+
+-- RLS helper: disjunctive (OR) multi-scope boolean check for required access level
+create or replace function api.has_access_any(
+  p_tenant_id      uuid,
+  p_permission_key text,
+  p_scope_ids      uuid[],
+  p_required_access text
+)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select multitenancy.has_access_any($1, $2, $3, $4);
 $$;
 
 -- RLS helper: backward-compatible boolean check for 'own' or 'all'
@@ -2288,7 +3651,9 @@ grant execute on function
   api.context_page(uuid, text, text, int),
   api.context(uuid, text, int),
   api.access_level(uuid, text, uuid[]),
+  api.access_level_any(uuid, text, uuid[]),
   api.has_access(uuid, text, uuid[], text),
+  api.has_access_any(uuid, text, uuid[], text),
   api.authorize(uuid, text, uuid[]),
   api.enforce_protected_keys_immutable()
 to authenticated;
@@ -2299,7 +3664,7 @@ to authenticated;
 -- ============================================================================
 
 update multitenancy.package_meta
-set version = '0.3.0',
+set version = '0.4.0',
     installed_at = now()
 where id = 1;
--- END 016_api_boundary.sql
+-- END 017_api_boundary.sql

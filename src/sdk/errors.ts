@@ -12,6 +12,8 @@ export const ERROR_CODES = [
   "EMAIL_MISMATCH",
   "LAST_OWNER",
   "ROLE_ESCALATION",
+  "SCOPE_CYCLE",
+  "MAX_SCOPE_DEPTH",
   "VERSION_MISMATCH",
   "UNKNOWN",
 ] as const;
@@ -34,6 +36,8 @@ export function mapPostgresError(err: { message?: string; code?: string }): Mult
   const msg = err.message ?? "Unknown error";
   const pgCode = err.code ?? "";
   if (msg.includes("ROLE_ESCALATION")) return new MultitenancyError("ROLE_ESCALATION", msg, err);
+  if (msg.includes("SCOPE_CYCLE")) return new MultitenancyError("SCOPE_CYCLE", msg, err);
+  if (msg.includes("MAX_SCOPE_DEPTH")) return new MultitenancyError("MAX_SCOPE_DEPTH", msg, err);
   if (msg.includes("EMAIL_MISMATCH")) return new MultitenancyError("EMAIL_MISMATCH", msg, err);
   if (msg.includes("FORBIDDEN") || pgCode === "42501") return new MultitenancyError("FORBIDDEN", msg, err);
   if (msg.includes("NOT_FOUND") || pgCode === "42704") return new MultitenancyError("NOT_FOUND", msg, err);

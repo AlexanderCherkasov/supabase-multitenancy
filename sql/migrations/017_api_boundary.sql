@@ -1,7 +1,7 @@
--- 016_api_boundary.sql
--- supabase-multitenancy v0.3.0 — API Boundary, schema lockdown & wrappers
+-- 017_api_boundary.sql
+-- supabase-multitenancy v0.4.0 — API Boundary, schema lockdown & wrappers
 -- Purpose: Expose public `api` routines and strictly lock down internal `multitenancy` schema.
--- Dependencies: 001_base through 015_admin_router
+-- Dependencies: 001_base through 016_admin_router
 
 -- ============================================================================
 -- 1. SCHEMA LOCKDOWN
@@ -39,6 +39,21 @@ as $$
   select multitenancy.access_level($1, $2, $3);
 $$;
 
+-- RLS helper: disjunctive (OR) multi-scope access level ('none', 'own', 'all')
+create or replace function api.access_level_any(
+  p_tenant_id      uuid,
+  p_permission_key text,
+  p_scope_ids      uuid[] default null
+)
+returns text
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select multitenancy.access_level_any($1, $2, $3);
+$$;
+
 -- RLS helper: boolean check for required access level ('own' or 'all')
 create or replace function api.has_access(
   p_tenant_id      uuid,
@@ -53,6 +68,22 @@ security definer
 set search_path = ''
 as $$
   select multitenancy.has_access($1, $2, $3, $4);
+$$;
+
+-- RLS helper: disjunctive (OR) multi-scope boolean check for required access level
+create or replace function api.has_access_any(
+  p_tenant_id      uuid,
+  p_permission_key text,
+  p_scope_ids      uuid[],
+  p_required_access text
+)
+returns boolean
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select multitenancy.has_access_any($1, $2, $3, $4);
 $$;
 
 -- RLS helper: backward-compatible boolean check for 'own' or 'all'
@@ -207,7 +238,9 @@ grant execute on function
   api.context_page(uuid, text, text, int),
   api.context(uuid, text, int),
   api.access_level(uuid, text, uuid[]),
+  api.access_level_any(uuid, text, uuid[]),
   api.has_access(uuid, text, uuid[], text),
+  api.has_access_any(uuid, text, uuid[], text),
   api.authorize(uuid, text, uuid[]),
   api.enforce_protected_keys_immutable()
 to authenticated;
@@ -218,6 +251,6 @@ to authenticated;
 -- ============================================================================
 
 update multitenancy.package_meta
-set version = '0.3.0',
+set version = '0.4.0',
     installed_at = now()
 where id = 1;

@@ -1,6 +1,6 @@
 -- 004_invitations.sql
--- supabase-multitenancy v0.3.0 — Invitations with one-time tokens
--- Purpose: Full lifecycle — expiry, revoke, resend, email-match, atomic accept.
+-- supabase-multitenancy v0.4.0 — Invitations with one-time tokens & scoped inviter isolation
+-- Purpose: Full lifecycle — expiry, revoke, resend, email-match, atomic accept, time-bound grants.
 -- Security: 256-bit entropy, URL-safe base64url, SHA-256 hash only, raw token once.
 -- Dependencies: 003_rbac
 
@@ -20,9 +20,14 @@ create table if not exists multitenancy.invitations (
 );
 create index if not exists idx_invitations_tenant_email on multitenancy.invitations(tenant_id, email_normalized);
 create unique index if not exists uq_invitations_hash on multitenancy.invitations(token_hash);
--- One active invitation per (tenant, normalized_email)
+-- One active invitation per (tenant, normalized_email, inviter) so independent scoped managers
+-- (e.g. Doctor A and Doctor B) can invite the same person to disjoint scopes without collision or leak.
 create unique index if not exists uq_invitations_active_per_email
-  on multitenancy.invitations(tenant_id, email_normalized)
+  on multitenancy.invitations(
+    tenant_id,
+    email_normalized,
+    coalesce(inviter_user_id, '00000000-0000-0000-0000-000000000000'::uuid)
+  )
   where revoked_at is null and accepted_at is null;
 drop trigger if exists trg_invitations_touch on multitenancy.invitations;
 create trigger trg_invitations_touch before update on multitenancy.invitations
@@ -34,6 +39,7 @@ create table if not exists multitenancy.invitation_grants (
   invitation_id uuid not null references multitenancy.invitations(id) on delete cascade,
   role_id uuid not null references multitenancy.roles(id) on delete cascade,
   scope_id uuid references multitenancy.scopes(id) on delete cascade,
+  expires_at timestamptz,
   created_at timestamptz not null default now(),
   unique(invitation_id, role_id, scope_id)
 );

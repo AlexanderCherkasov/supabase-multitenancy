@@ -14,7 +14,9 @@ set description = excluded.description,
 insert into multitenancy.roles (key, name, description) values
   ('e2e_writer', 'E2E writer', 'Own CRUD inside an assigned project'),
   ('e2e_limited_admin', 'E2E limited admin', 'May manage members but cannot grant document-all'),
-  ('e2e_manager', 'E2E manager', 'Document-wide access used to prove escalation denial')
+  ('e2e_manager', 'E2E manager', 'Document-wide access used to prove escalation denial'),
+  ('e2e_scoped_clinician', 'E2E scoped clinician', 'Scoped clinician managing own patients, care team, and scoped invites'),
+  ('e2e_group_admin', 'E2E group admin', 'Can manage groups but holds no clinical scope permissions')
 on conflict (key) do update
 set name = excluded.name,
     description = excluded.description;
@@ -31,7 +33,16 @@ from (
     ('e2e_manager', 'documents.read', 'all'),
     ('e2e_manager', 'documents.create', 'all'),
     ('e2e_manager', 'documents.update', 'all'),
-    ('e2e_manager', 'documents.delete', 'all')
+    ('e2e_manager', 'documents.delete', 'all'),
+    ('e2e_scoped_clinician', 'documents.read', 'all'),
+    ('e2e_scoped_clinician', 'documents.create', 'all'),
+    ('e2e_scoped_clinician', 'documents.update', 'all'),
+    ('e2e_scoped_clinician', 'multitenancy.members.read', 'own'),
+    ('e2e_scoped_clinician', 'multitenancy.members.manage', 'own'),
+    ('e2e_scoped_clinician', 'multitenancy.members.invite', 'own'),
+    ('e2e_scoped_clinician', 'multitenancy.scopes.manage', 'all'),
+    ('e2e_group_admin', 'multitenancy.groups.read', 'own'),
+    ('e2e_group_admin', 'multitenancy.groups.manage', 'own')
 ) as x(role_key, permission_key, access_level)
 join multitenancy.roles r on r.key = x.role_key
 join multitenancy.permissions p on p.key = x.permission_key

@@ -1,7 +1,7 @@
--- 015_admin_router.sql
--- supabase-multitenancy v0.3.0 — Central administrative dispatcher & grant validation
+-- 016_admin_router.sql
+-- supabase-multitenancy v0.4.0 — Central administrative dispatcher & grant validation
 -- Purpose: Unified admin router with strict pre-validation and role mutation restrictions.
--- Dependencies: 006_authorize, 011_admin_tenant, 012_admin_scope, 013_admin_member, 014_admin_invitation
+-- Dependencies: 006_authorize, 011_admin_tenant, 012_admin_scope, 013_admin_member, 014_admin_invitation, 015_admin_group
 
 drop function if exists public.multitenancy_admin(uuid, text, jsonb);
 
@@ -73,6 +73,14 @@ begin
         raise exception 'INVALID_INPUT: scope belongs to another tenant' using errcode = '22P02';
       end if;
     end if;
+
+    if nullif(g->>'expires_at', '') is not null then
+      begin
+        perform (g->>'expires_at')::timestamptz;
+      exception when invalid_datetime_format or datetime_field_overflow or invalid_text_representation then
+        raise exception 'INVALID_INPUT: expires_at must be a valid ISO-8601 timestamp' using errcode = '22P02';
+      end;
+    end if;
   end loop;
 end;
 $$;
@@ -128,6 +136,8 @@ begin
 
   if p_command in ('member.set_grants', 'invitation.create') then
     perform multitenancy.validate_grants(p_tenant_id, p_payload->'grants');
+  elsif p_command in ('member.add_grant', 'member.remove_grant', 'group.add_grant', 'group.remove_grant') then
+    perform multitenancy.validate_grants(p_tenant_id, jsonb_build_array(p_payload));
   end if;
 
   case split_part(p_command, '.', 1)
@@ -148,6 +158,11 @@ begin
 
     when 'invitation' then
       v_data := multitenancy._admin_invitation(
+        v_uid, p_tenant_id, v_is_owner, p_command, p_payload
+      );
+
+    when 'group' then
+      v_data := multitenancy._admin_group(
         v_uid, p_tenant_id, v_is_owner, p_command, p_payload
       );
 

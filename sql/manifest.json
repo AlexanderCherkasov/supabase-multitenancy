@@ -1,86 +1,91 @@
 {
   "package": "supabase-multitenancy",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "migrations": [
     {
-      "version": "0.3.0",
+      "version": "0.4.0",
       "file": "migrations/001_base.sql",
       "checksum": "2e9a7ca33c948c288f44011bf444c19cc5025ac7eb93bade8c85e1a55bc29bbf"
     },
     {
-      "version": "0.3.0",
+      "version": "0.4.0",
       "file": "migrations/002_identities.sql",
-      "checksum": "a383579ed5eec6a10442355d1f5d9dc56db7c265060ccf945f4023839a24388d"
+      "checksum": "bde4d01b9247a68a95695e5b86b107cb8e32863e9302f04e477671ed35243a77"
     },
     {
-      "version": "0.3.0",
+      "version": "0.4.0",
       "file": "migrations/003_rbac.sql",
-      "checksum": "3c7e290490e7b6caf732ede7b936524d01ae23f767c3bd0bcfdfa700e66b7ebf"
+      "checksum": "4b935880037034733b761a6cc5cd95c9d6c77dd11b21f9b0095f979940f6f038"
     },
     {
-      "version": "0.3.0",
+      "version": "0.4.0",
       "file": "migrations/004_invitations.sql",
-      "checksum": "d1ca90b1260c59bc1779bb3e7bae08fa847a96a112297bfad94f75c3573718ae"
+      "checksum": "50cdd7e6ac2559bcea1e6c272a2e65c07f3910cee3ec5a28cf3d0558b2180014"
     },
     {
-      "version": "0.3.0",
+      "version": "0.4.0",
       "file": "migrations/005_audit.sql",
       "checksum": "6d5eec8e2444f8845a51d060774fd4c78304a0bbd8813c7246721496e5e2ae53"
     },
     {
-      "version": "0.3.0",
+      "version": "0.4.0",
       "file": "migrations/006_authorize.sql",
-      "checksum": "aa2a5fade4fb5593eb4f56e667f620c133b0ce641046786923ebd9c6eb9bc368"
+      "checksum": "9e54cec11571c56a98bda6aa9911dc0249d6cb853e9ae31819b1a102171a3aec"
     },
     {
-      "version": "0.3.0",
+      "version": "0.4.0",
       "file": "migrations/007_rpc_tenant.sql",
       "checksum": "d4f5f2aecec7cc9554205f2357a575b40890da2761996b54425ae44f09b7fcd1"
     },
     {
-      "version": "0.3.0",
+      "version": "0.4.0",
       "file": "migrations/008_rpc_cursor.sql",
-      "checksum": "50577402b5bf8fd8177ee585ade4627f9af27f291ff4ab04809e9b223a42522c"
+      "checksum": "1bfb538e8a17b88646423c51afd75288412b32dd9383e2e4511dd7ea509cbc29"
     },
     {
-      "version": "0.3.0",
+      "version": "0.4.0",
       "file": "migrations/009_rpc_context.sql",
-      "checksum": "337e0fdf145d365b32613adf55b96be509c93823f7c31d2c15bca229c700293a"
+      "checksum": "9389464b36f90cf937a8a12269025a482b7a34d316885681d50a5d381f6b7472"
     },
     {
-      "version": "0.3.0",
+      "version": "0.4.0",
       "file": "migrations/010_rpc_invitations.sql",
-      "checksum": "6f0425e3d33cc35fb4fff8780df3bda69dda3907d4772dcd58ccdb5eb4acfb56"
+      "checksum": "bf74218526afc17cd3ad054ab68d782f45388e4cb24e4e11d2fb682139f333c6"
     },
     {
-      "version": "0.3.0",
+      "version": "0.4.0",
       "file": "migrations/011_admin_tenant.sql",
       "checksum": "edc931c7795a445277f70eeb356ddee580541113a04217b36ccea29216211348"
     },
     {
-      "version": "0.3.0",
+      "version": "0.4.0",
       "file": "migrations/012_admin_scope.sql",
-      "checksum": "0ed878fc8398d1b28c6d7bc1b2c74b9b99dd302039eeebf25adaa60040cbe26d"
+      "checksum": "e1567db1dd418205f452b3d1a25aa2d76e07f5e5c9efb12787897f5686e95fda"
     },
     {
-      "version": "0.3.0",
+      "version": "0.4.0",
       "file": "migrations/013_admin_member.sql",
-      "checksum": "8152c059e56e5695da9d5ff60d1dd454624d91cbc821fac315c5a4eb534a2695"
+      "checksum": "01e5967e861582cedd6a8a6887af5aa35140c1a4b645a593002d994a64dd32cc"
     },
     {
-      "version": "0.3.0",
+      "version": "0.4.0",
       "file": "migrations/014_admin_invitation.sql",
-      "checksum": "796581b01e09224da3ad670d40bd8947411983b7645570a59c69470e205e07bc"
+      "checksum": "2a7e14d6565787bb6c0e1f30f3a315f712106bf69b120cdf8110dd49d450cdae"
     },
     {
-      "version": "0.3.0",
-      "file": "migrations/015_admin_router.sql",
-      "checksum": "8641b0399216ceca8befedb3831ecc20340502e42814dba79eb0e59295dfe569"
+      "version": "0.4.0",
+      "file": "migrations/015_admin_group.sql",
+      "checksum": "02bc1c25f60d101adfe40ef99e7573ae5140f6792ff4662faadc93dab106e05b"
     },
     {
-      "version": "0.3.0",
-      "file": "migrations/016_api_boundary.sql",
-      "checksum": "f891f64e85c68c8bdf0669d2a2d541549acb7629e62a0662458a213fae3032ec"
+      "version": "0.4.0",
+      "file": "migrations/016_admin_router.sql",
+      "checksum": "95c483ab2e1f30d949baf50b614cd61e635c7e27cdddd15efb43eeaef87b5e50"
+    },
+    {
+      "version": "0.4.0",
+      "file": "migrations/017_api_boundary.sql",
+      "checksum": "ba865392b362543ff30a76aaf4dc53ed81f8e193232f16fddc0f6635ede32ffe"
     }
   ]
 }

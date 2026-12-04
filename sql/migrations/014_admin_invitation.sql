@@ -1,6 +1,7 @@
 -- 014_admin_invitation.sql
--- supabase-multitenancy v0.3.0 — Invitation administration routines
--- Purpose: Private handlers for creating, resending, and revoking invitations.
+-- supabase-multitenancy v0.4.0 — Scoped invitation administration routines
+-- Purpose: Private handlers for creating, resending, and revoking invitations with
+--          per-scope inviter authorization, time-bound grants, and cross-scope isolation.
 -- Dependencies: 004_invitations, 006_authorize, 011_admin_tenant
 
 -- ============================================================================
@@ -21,25 +22,48 @@ set search_path = ''
 as $$
 declare
   v_invitation_id uuid;
+  v_inviter_id    uuid;
   v_email         text;
   v_email_norm    text;
   v_raw_token     text;
   v_token_hash    text;
   v_expires_at    timestamptz;
   v_ttl           int;
+  v_grants        jsonb;
 begin
-  if not p_is_owner and not multitenancy.authorize(p_tenant_id, 'multitenancy.members.invite', null) then
-    raise exception 'FORBIDDEN' using errcode = '42501';
-  end if;
-
   case p_command
     when 'invitation.create' then
+      v_grants := coalesce(p_payload->'grants', '[]'::jsonb);
+
       if exists (
         select 1
-        from jsonb_array_elements(coalesce(p_payload->'grants', '[]'::jsonb)) g
+        from jsonb_array_elements(v_grants) g
         where (nullif(g->>'role_id', '') is null) = (nullif(g->>'role_key', '') is null)
       ) then
         raise exception 'INVALID_INPUT: exactly one of role_id or role_key is required' using errcode = '22P02';
+      end if;
+
+      -- Per-scope invite authorization:
+      -- Empty grants require tenant-wide members.invite; scoped grants require members.invite on EVERY target scope.
+      if not p_is_owner then
+        if jsonb_array_length(v_grants) = 0 then
+          if not multitenancy.authorize(p_tenant_id, 'multitenancy.members.invite', null) then
+            raise exception 'FORBIDDEN' using errcode = '42501';
+          end if;
+        else
+          if exists (
+            select 1
+            from jsonb_array_elements(v_grants) g
+            where not multitenancy.has_access(
+              p_tenant_id,
+              'multitenancy.members.invite',
+              case when nullif(g->>'scope_id', '') is not null then array[(g->>'scope_id')::uuid] else null end,
+              'own'
+            )
+          ) then
+            raise exception 'FORBIDDEN' using errcode = '42501';
+          end if;
+        end if;
       end if;
 
       v_email := p_payload->>'email';
@@ -78,12 +102,13 @@ begin
       )
       returning id into v_invitation_id;
 
-      insert into multitenancy.invitation_grants (invitation_id, role_id, scope_id)
+      insert into multitenancy.invitation_grants (invitation_id, role_id, scope_id, expires_at)
       select
         v_invitation_id,
         r.id,
-        nullif(g->>'scope_id', '')::uuid
-      from jsonb_array_elements(coalesce(p_payload->'grants', '[]'::jsonb)) g
+        nullif(g->>'scope_id', '')::uuid,
+        nullif(g->>'expires_at', '')::timestamptz
+      from jsonb_array_elements(v_grants) g
       join multitenancy.roles r on (
         r.id = nullif(g->>'role_id', '')::uuid
         or r.key = nullif(g->>'role_key', '')
@@ -126,6 +151,33 @@ begin
     when 'invitation.resend' then
       v_invitation_id := (p_payload->>'invitation_id')::uuid;
 
+      select inviter_user_id into v_inviter_id
+      from multitenancy.invitations
+      where id          = v_invitation_id
+        and tenant_id   = p_tenant_id
+        and accepted_at is null;
+
+      if not found then
+        raise exception 'NOT_FOUND' using errcode = '42704';
+      end if;
+
+      if not p_is_owner and not multitenancy.has_access(p_tenant_id, 'multitenancy.members.invite', null, 'all') then
+        if v_inviter_id is distinct from p_actor_id
+           or exists (
+             select 1
+             from multitenancy.invitation_grants ig
+             where ig.invitation_id = v_invitation_id
+               and not multitenancy.has_access(
+                 p_tenant_id,
+                 'multitenancy.members.invite',
+                 case when ig.scope_id is not null then array[ig.scope_id] else null end,
+                 'own'
+               )
+           ) then
+          raise exception 'FORBIDDEN' using errcode = '42501';
+        end if;
+      end if;
+
       select invitation_ttl_hours into v_ttl from multitenancy.settings where id = 1;
       v_expires_at := now() + (v_ttl || ' hours')::interval;
 
@@ -144,10 +196,6 @@ begin
         and accepted_at is null
       returning email into v_email;
 
-      if not found then
-        raise exception 'NOT_FOUND' using errcode = '42704';
-      end if;
-
       perform multitenancy._admin_audit(
         p_tenant_id, p_actor_id, p_command, 'invitation', v_invitation_id::text,
         jsonb_build_object('expires_at', v_expires_at)
@@ -162,10 +210,8 @@ begin
     when 'invitation.revoke' then
       v_invitation_id := (p_payload->>'invitation_id')::uuid;
 
-      update multitenancy.invitations
-      set
-        revoked_at = now(),
-        updated_at = now()
+      select inviter_user_id into v_inviter_id
+      from multitenancy.invitations
       where id          = v_invitation_id
         and tenant_id   = p_tenant_id
         and accepted_at is null;
@@ -173,6 +219,31 @@ begin
       if not found then
         raise exception 'NOT_FOUND' using errcode = '42704';
       end if;
+
+      if not p_is_owner and not multitenancy.has_access(p_tenant_id, 'multitenancy.members.invite', null, 'all') then
+        if v_inviter_id is distinct from p_actor_id
+           or exists (
+             select 1
+             from multitenancy.invitation_grants ig
+             where ig.invitation_id = v_invitation_id
+               and not multitenancy.has_access(
+                 p_tenant_id,
+                 'multitenancy.members.invite',
+                 case when ig.scope_id is not null then array[ig.scope_id] else null end,
+                 'own'
+               )
+           ) then
+          raise exception 'FORBIDDEN' using errcode = '42501';
+        end if;
+      end if;
+
+      update multitenancy.invitations
+      set
+        revoked_at = now(),
+        updated_at = now()
+      where id          = v_invitation_id
+        and tenant_id   = p_tenant_id
+        and accepted_at is null;
 
       perform multitenancy._admin_audit(
         p_tenant_id, p_actor_id, p_command, 'invitation', v_invitation_id::text

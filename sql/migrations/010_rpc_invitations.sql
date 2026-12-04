@@ -1,6 +1,6 @@
 -- 010_rpc_invitations.sql
--- supabase-multitenancy v0.3.0 — Invitation acceptance & preview RPCs
--- Purpose: Token verification, anonymous preview, and atomic acceptance.
+-- supabase-multitenancy v0.4.0 — Invitation acceptance & preview RPCs
+-- Purpose: Token verification, anonymous preview, and atomic acceptance (with expires_at).
 -- Dependencies: 004_invitations, 006_authorize
 
 -- ============================================================================
@@ -35,7 +35,7 @@ begin
     t.name as tenant_name,
     t.id as tenant_id,
     (
-      select jsonb_agg(jsonb_build_object('role', r.key, 'scope_id', ig.scope_id))
+      select jsonb_agg(jsonb_build_object('role', r.key, 'scope_id', ig.scope_id, 'expires_at', ig.expires_at))
       from multitenancy.invitation_grants ig
       join multitenancy.roles r on r.id = ig.role_id
       where ig.invitation_id = i.id
@@ -166,11 +166,29 @@ begin
   do update set status = 'active', updated_at = now()
   returning id into v_membership_id;
 
-  insert into multitenancy.role_assignments (tenant_id, membership_id, role_id, scope_id)
-  select v_inv.tenant_id, v_membership_id, ig.role_id, ig.scope_id
+  -- Apply scoped grants (upsert preserves permanent grants and extends expirations)
+  insert into multitenancy.role_assignments (tenant_id, membership_id, role_id, scope_id, expires_at)
+  select v_inv.tenant_id, v_membership_id, ig.role_id, ig.scope_id, ig.expires_at
   from multitenancy.invitation_grants ig
   where ig.invitation_id = v_inv.id
-  on conflict do nothing;
+    and ig.scope_id is not null
+  on conflict (membership_id, role_id, scope_id) where membership_id is not null and scope_id is not null
+  do update set expires_at = case
+    when multitenancy.role_assignments.expires_at is null or excluded.expires_at is null then null
+    else greatest(multitenancy.role_assignments.expires_at, excluded.expires_at)
+  end;
+
+  -- Apply tenant-wide grants
+  insert into multitenancy.role_assignments (tenant_id, membership_id, role_id, scope_id, expires_at)
+  select v_inv.tenant_id, v_membership_id, ig.role_id, null, ig.expires_at
+  from multitenancy.invitation_grants ig
+  where ig.invitation_id = v_inv.id
+    and ig.scope_id is null
+  on conflict (membership_id, role_id) where membership_id is not null and scope_id is null
+  do update set expires_at = case
+    when multitenancy.role_assignments.expires_at is null or excluded.expires_at is null then null
+    else greatest(multitenancy.role_assignments.expires_at, excluded.expires_at)
+  end;
 
   update multitenancy.invitations
   set accepted_at = now(),
