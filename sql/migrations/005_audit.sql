@@ -5,7 +5,9 @@
 
 create table if not exists multitenancy.audit_events (
   id uuid primary key default gen_random_uuid(),
-  tenant_id uuid references multitenancy.tenants(id) on delete set null,
+  -- Deliberately not an FK: deleting a tenant must not mutate audit history
+  -- or conflict with the append-only BEFORE UPDATE trigger.
+  tenant_id uuid,
   -- Deliberately not an FK: deleting an auth user must not erase audit identity.
   actor_user_id uuid,
   command text not null,
@@ -14,6 +16,8 @@ create table if not exists multitenancy.audit_events (
   payload jsonb not null default '{}'::jsonb,
   created_at timestamptz not null default now()
 );
+-- Idempotent upgrade from v0.3.0..v0.4.1 where tenant_id had ON DELETE SET NULL FK
+alter table multitenancy.audit_events drop constraint if exists audit_events_tenant_id_fkey;
 create index if not exists idx_audit_tenant_created on multitenancy.audit_events(tenant_id, created_at desc);
 create index if not exists idx_audit_actor on multitenancy.audit_events(actor_user_id);
 

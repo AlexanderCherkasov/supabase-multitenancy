@@ -91,6 +91,55 @@ create table if not exists multitenancy.role_assignments (
   foreign key (tenant_id, scope_id)
     references multitenancy.scopes(tenant_id, id) on delete cascade
 );
+-- Idempotent upgrade from v0.3.0 where role_assignments had membership_id NOT NULL and no group_id/expires_at
+alter table multitenancy.role_assignments alter column membership_id drop not null;
+alter table multitenancy.role_assignments add column if not exists group_id uuid;
+alter table multitenancy.role_assignments add column if not exists expires_at timestamptz;
+alter table multitenancy.role_assignments drop constraint if exists role_assignments_membership_id_role_id_scope_id_key;
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'multitenancy.role_assignments'::regclass
+      and conname = 'chk_role_assignments_principal'
+  ) then
+    alter table multitenancy.role_assignments
+      add constraint chk_role_assignments_principal check (
+        (membership_id is not null and group_id is null)
+        or (membership_id is null and group_id is not null)
+      );
+  end if;
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'multitenancy.role_assignments'::regclass
+      and contype = 'f'
+      and confrelid = 'multitenancy.groups'::regclass
+  ) then
+    alter table multitenancy.role_assignments
+      add constraint fk_role_assignments_group
+      foreign key (tenant_id, group_id)
+      references multitenancy.groups(tenant_id, id) on delete cascade;
+  end if;
+  -- Rebuild v0.3.0 indexes whose columns or partial predicates changed in v0.4.0
+  if exists (
+    select 1 from pg_indexes
+    where schemaname = 'multitenancy'
+      and tablename = 'role_assignments'
+      and indexname = 'idx_role_assignments_membership'
+      and indexdef not ilike '%membership_id IS NOT NULL%'
+  ) then
+    drop index multitenancy.idx_role_assignments_membership;
+  end if;
+  if exists (
+    select 1 from pg_indexes
+    where schemaname = 'multitenancy'
+      and tablename = 'role_assignments'
+      and indexname = 'uq_role_assignments_tenant_wide'
+      and indexdef not ilike '%membership_id IS NOT NULL%'
+  ) then
+    drop index multitenancy.uq_role_assignments_tenant_wide;
+  end if;
+end $$;
 create index if not exists idx_role_assignments_membership
   on multitenancy.role_assignments(tenant_id, membership_id, scope_id)
   where membership_id is not null;

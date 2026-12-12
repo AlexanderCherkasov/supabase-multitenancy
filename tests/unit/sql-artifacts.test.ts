@@ -36,3 +36,11 @@ test("privileged SQL has no dynamic row dispatcher or public role mutation comma
   assert.match(install, /roles and role permissions are DBA-managed/);
   assert.match(install, /revoke all on table multitenancy\.roles, multitenancy\.role_permissions/);
 });
+
+test("install artifact preserves consumer api functions and supports idempotent upgrades", () => {
+  const install = readFileSync(join(sqlRoot, "install.sql"), "utf8");
+  assert.doesNotMatch(install, /revoke\s+all\s+on\s+all\s+functions\s+in\s+schema\s+api\b/i);
+  assert.doesNotMatch(install, /tenant_id\s+uuid\s+references\s+multitenancy\.tenants\(id\)\s+on\s+delete\s+set\s+null/i);
+  assert.match(install, /alter table multitenancy\.scopes add column if not exists parent_scope_id uuid/i);
+  assert.match(install, /and expires_at <= now\(\)/i);
+});

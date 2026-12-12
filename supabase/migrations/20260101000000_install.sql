@@ -123,6 +123,32 @@ create table if not exists multitenancy.scopes (
 );
 -- Composite unique for FK target (tenant_id, id) — lets app tables FK both columns
 create unique index if not exists uq_scopes_tenant_id on multitenancy.scopes(tenant_id, id);
+-- Idempotent upgrade from v0.3.0 where scopes had no parent_scope_id column/constraints
+alter table multitenancy.scopes add column if not exists parent_scope_id uuid;
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'multitenancy.scopes'::regclass
+      and contype = 'c'
+      and pg_get_constraintdef(oid) ilike '%parent_scope_id%'
+  ) then
+    alter table multitenancy.scopes
+      add constraint chk_scopes_parent_not_self
+      check (parent_scope_id is null or parent_scope_id <> id);
+  end if;
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'multitenancy.scopes'::regclass
+      and contype = 'f'
+      and confrelid = 'multitenancy.scopes'::regclass
+  ) then
+    alter table multitenancy.scopes
+      add constraint fk_scopes_parent
+      foreign key (tenant_id, parent_scope_id)
+      references multitenancy.scopes(tenant_id, id) on delete restrict;
+  end if;
+end $$;
 create index if not exists idx_scopes_tenant_kind on multitenancy.scopes(tenant_id, kind);
 create index if not exists idx_scopes_tenant_parent on multitenancy.scopes(tenant_id, parent_scope_id);
 drop trigger if exists trg_scopes_touch on multitenancy.scopes;
@@ -148,6 +174,15 @@ create index if not exists idx_scope_ancestors_tenant_desc
   on multitenancy.scope_ancestors(tenant_id, descendant_id, ancestor_id);
 create index if not exists idx_scope_ancestors_tenant_anc
   on multitenancy.scope_ancestors(tenant_id, ancestor_id, descendant_id);
+-- Backfill self-ancestor rows (depth 0) for scopes upgraded from v0.3.0
+insert into multitenancy.scope_ancestors (tenant_id, ancestor_id, descendant_id, depth)
+select s.tenant_id, s.id, s.id, 0
+from multitenancy.scopes s
+where not exists (
+  select 1 from multitenancy.scope_ancestors a
+  where a.descendant_id = s.id and a.ancestor_id = s.id
+)
+on conflict (descendant_id, ancestor_id) do nothing;
 
 create or replace function multitenancy.scopes_ancestors_after_insert()
 returns trigger
@@ -462,6 +497,55 @@ create table if not exists multitenancy.role_assignments (
   foreign key (tenant_id, scope_id)
     references multitenancy.scopes(tenant_id, id) on delete cascade
 );
+-- Idempotent upgrade from v0.3.0 where role_assignments had membership_id NOT NULL and no group_id/expires_at
+alter table multitenancy.role_assignments alter column membership_id drop not null;
+alter table multitenancy.role_assignments add column if not exists group_id uuid;
+alter table multitenancy.role_assignments add column if not exists expires_at timestamptz;
+alter table multitenancy.role_assignments drop constraint if exists role_assignments_membership_id_role_id_scope_id_key;
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'multitenancy.role_assignments'::regclass
+      and conname = 'chk_role_assignments_principal'
+  ) then
+    alter table multitenancy.role_assignments
+      add constraint chk_role_assignments_principal check (
+        (membership_id is not null and group_id is null)
+        or (membership_id is null and group_id is not null)
+      );
+  end if;
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'multitenancy.role_assignments'::regclass
+      and contype = 'f'
+      and confrelid = 'multitenancy.groups'::regclass
+  ) then
+    alter table multitenancy.role_assignments
+      add constraint fk_role_assignments_group
+      foreign key (tenant_id, group_id)
+      references multitenancy.groups(tenant_id, id) on delete cascade;
+  end if;
+  -- Rebuild v0.3.0 indexes whose columns or partial predicates changed in v0.4.0
+  if exists (
+    select 1 from pg_indexes
+    where schemaname = 'multitenancy'
+      and tablename = 'role_assignments'
+      and indexname = 'idx_role_assignments_membership'
+      and indexdef not ilike '%membership_id IS NOT NULL%'
+  ) then
+    drop index multitenancy.idx_role_assignments_membership;
+  end if;
+  if exists (
+    select 1 from pg_indexes
+    where schemaname = 'multitenancy'
+      and tablename = 'role_assignments'
+      and indexname = 'uq_role_assignments_tenant_wide'
+      and indexdef not ilike '%membership_id IS NOT NULL%'
+  ) then
+    drop index multitenancy.uq_role_assignments_tenant_wide;
+  end if;
+end $$;
 create index if not exists idx_role_assignments_membership
   on multitenancy.role_assignments(tenant_id, membership_id, scope_id)
   where membership_id is not null;
@@ -548,6 +632,18 @@ create index if not exists idx_invitations_tenant_email on multitenancy.invitati
 create unique index if not exists uq_invitations_hash on multitenancy.invitations(token_hash);
 -- One active invitation per (tenant, normalized_email, inviter) so independent scoped managers
 -- (e.g. Doctor A and Doctor B) can invite the same person to disjoint scopes without collision or leak.
+do $$
+begin
+  if exists (
+    select 1 from pg_indexes
+    where schemaname = 'multitenancy'
+      and tablename = 'invitations'
+      and indexname = 'uq_invitations_active_per_email'
+      and indexdef not ilike '%inviter_user_id%'
+  ) then
+    drop index multitenancy.uq_invitations_active_per_email;
+  end if;
+end $$;
 create unique index if not exists uq_invitations_active_per_email
   on multitenancy.invitations(
     tenant_id,
@@ -569,6 +665,8 @@ create table if not exists multitenancy.invitation_grants (
   created_at timestamptz not null default now(),
   unique(invitation_id, role_id, scope_id)
 );
+-- Idempotent upgrade from v0.3.0 where invitation_grants had no expires_at column
+alter table multitenancy.invitation_grants add column if not exists expires_at timestamptz;
 create unique index if not exists uq_invitation_grants_tenant_wide
   on multitenancy.invitation_grants(invitation_id, role_id) where scope_id is null;
 create index if not exists idx_invitation_grants_invitation on multitenancy.invitation_grants(invitation_id);
@@ -625,7 +723,9 @@ create trigger trg_invitation_grants_tenant_check
 
 create table if not exists multitenancy.audit_events (
   id uuid primary key default gen_random_uuid(),
-  tenant_id uuid references multitenancy.tenants(id) on delete set null,
+  -- Deliberately not an FK: deleting a tenant must not mutate audit history
+  -- or conflict with the append-only BEFORE UPDATE trigger.
+  tenant_id uuid,
   -- Deliberately not an FK: deleting an auth user must not erase audit identity.
   actor_user_id uuid,
   command text not null,
@@ -634,6 +734,8 @@ create table if not exists multitenancy.audit_events (
   payload jsonb not null default '{}'::jsonb,
   created_at timestamptz not null default now()
 );
+-- Idempotent upgrade from v0.3.0..v0.4.1 where tenant_id had ON DELETE SET NULL FK
+alter table multitenancy.audit_events drop constraint if exists audit_events_tenant_id_fkey;
 create index if not exists idx_audit_tenant_created on multitenancy.audit_events(tenant_id, created_at desc);
 create index if not exists idx_audit_actor on multitenancy.audit_events(actor_user_id);
 
@@ -2895,6 +2997,20 @@ begin
       v_raw_token := replace(replace(replace(v_raw_token, '+', '-'), '/', '_'), '=', '');
       v_token_hash := encode(extensions.digest(v_raw_token, 'sha256'), 'hex');
 
+      -- Supersede any already-expired pending invitation for the same
+      -- (tenant, email, inviter) so it does not block creating a new one.
+      update multitenancy.invitations
+      set
+        revoked_at = now(),
+        updated_at = now()
+      where tenant_id = p_tenant_id
+        and email_normalized = v_email_norm
+        and coalesce(inviter_user_id, '00000000-0000-0000-0000-000000000000'::uuid)
+          = coalesce(p_actor_id, '00000000-0000-0000-0000-000000000000'::uuid)
+        and revoked_at is null
+        and accepted_at is null
+        and expires_at <= now();
+
       insert into multitenancy.invitations (
         tenant_id,
         email,
@@ -3880,7 +3996,24 @@ $$;
 -- 3. API PERMISSIONS
 -- ============================================================================
 
-revoke all on all functions in schema api from public, anon, authenticated;
+-- Revoke only package-owned functions in schema api so consumer RPCs in api are preserved.
+revoke all on function
+  api.invitation_preview(text),
+  api.create_tenant(text, text),
+  api.can(uuid, text, uuid[]),
+  api.admin(uuid, text, jsonb),
+  api.accept_invitation(text),
+  api.context_page(uuid, text, text, int),
+  api.context(uuid, text, int),
+  api.access_level(uuid, text, uuid[]),
+  api.access_level_any(uuid, text, uuid[]),
+  api.has_access(uuid, text, uuid[], text),
+  api.has_access_any(uuid, text, uuid[], text),
+  api.authorize(uuid, text, uuid[]),
+  api.authorized_tenant_ids(text, text),
+  api.authorized_scope_ids(text, text, uuid),
+  api.enforce_protected_keys_immutable()
+from public, anon, authenticated;
 
 grant execute on function api.invitation_preview(text) to anon, authenticated;
 

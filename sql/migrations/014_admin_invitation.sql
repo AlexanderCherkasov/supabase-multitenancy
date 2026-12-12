@@ -85,6 +85,20 @@ begin
       v_raw_token := replace(replace(replace(v_raw_token, '+', '-'), '/', '_'), '=', '');
       v_token_hash := encode(extensions.digest(v_raw_token, 'sha256'), 'hex');
 
+      -- Supersede any already-expired pending invitation for the same
+      -- (tenant, email, inviter) so it does not block creating a new one.
+      update multitenancy.invitations
+      set
+        revoked_at = now(),
+        updated_at = now()
+      where tenant_id = p_tenant_id
+        and email_normalized = v_email_norm
+        and coalesce(inviter_user_id, '00000000-0000-0000-0000-000000000000'::uuid)
+          = coalesce(p_actor_id, '00000000-0000-0000-0000-000000000000'::uuid)
+        and revoked_at is null
+        and accepted_at is null
+        and expires_at <= now();
+
       insert into multitenancy.invitations (
         tenant_id,
         email,

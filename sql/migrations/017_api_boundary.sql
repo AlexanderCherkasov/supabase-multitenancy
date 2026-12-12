@@ -262,7 +262,24 @@ $$;
 -- 3. API PERMISSIONS
 -- ============================================================================
 
-revoke all on all functions in schema api from public, anon, authenticated;
+-- Revoke only package-owned functions in schema api so consumer RPCs in api are preserved.
+revoke all on function
+  api.invitation_preview(text),
+  api.create_tenant(text, text),
+  api.can(uuid, text, uuid[]),
+  api.admin(uuid, text, jsonb),
+  api.accept_invitation(text),
+  api.context_page(uuid, text, text, int),
+  api.context(uuid, text, int),
+  api.access_level(uuid, text, uuid[]),
+  api.access_level_any(uuid, text, uuid[]),
+  api.has_access(uuid, text, uuid[], text),
+  api.has_access_any(uuid, text, uuid[], text),
+  api.authorize(uuid, text, uuid[]),
+  api.authorized_tenant_ids(text, text),
+  api.authorized_scope_ids(text, text, uuid),
+  api.enforce_protected_keys_immutable()
+from public, anon, authenticated;
 
 grant execute on function api.invitation_preview(text) to anon, authenticated;
 

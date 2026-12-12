@@ -10,22 +10,22 @@
     {
       "version": "0.4.1",
       "file": "migrations/002_identities.sql",
-      "checksum": "bde4d01b9247a68a95695e5b86b107cb8e32863e9302f04e477671ed35243a77"
+      "checksum": "eb3de2e15c052e135c51149fef51c4f4a51787582830596114ebe0f96a488c4b"
     },
     {
       "version": "0.4.1",
       "file": "migrations/003_rbac.sql",
-      "checksum": "4b935880037034733b761a6cc5cd95c9d6c77dd11b21f9b0095f979940f6f038"
+      "checksum": "e16fe797da899b14a16937510e5249beb7e59d3c915c47e472ea0a0421ebdcd9"
     },
     {
       "version": "0.4.1",
       "file": "migrations/004_invitations.sql",
-      "checksum": "50cdd7e6ac2559bcea1e6c272a2e65c07f3910cee3ec5a28cf3d0558b2180014"
+      "checksum": "e7d0be3156dd405cace33e050e44abc63cd4e31626930b606c789f757a4c7d7f"
     },
     {
       "version": "0.4.1",
       "file": "migrations/005_audit.sql",
-      "checksum": "6d5eec8e2444f8845a51d060774fd4c78304a0bbd8813c7246721496e5e2ae53"
+      "checksum": "20b2c8000772dfe0b478193becdfa9bba0034ead59d800af04ddcfc61ff40604"
     },
     {
       "version": "0.4.1",
@@ -70,7 +70,7 @@
     {
       "version": "0.4.1",
       "file": "migrations/014_admin_invitation.sql",
-      "checksum": "2a7e14d6565787bb6c0e1f30f3a315f712106bf69b120cdf8110dd49d450cdae"
+      "checksum": "ae1e023a2361100788bfca005db5b6f0910af8900342e6293b259186d030b587"
     },
     {
       "version": "0.4.1",
@@ -85,7 +85,7 @@
     {
       "version": "0.4.1",
       "file": "migrations/017_api_boundary.sql",
-      "checksum": "aeaef0f17223a6bcadb291c104c8a25b255b2ed52751151071626f52682dbf28"
+      "checksum": "4ea4e4df4bfa3b8bf47645ddb4f442493ee5e50a431f3962a902eb24be78f2fe"
     }
   ]
 }

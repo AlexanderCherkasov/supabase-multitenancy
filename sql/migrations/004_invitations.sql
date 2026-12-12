@@ -22,6 +22,18 @@ create index if not exists idx_invitations_tenant_email on multitenancy.invitati
 create unique index if not exists uq_invitations_hash on multitenancy.invitations(token_hash);
 -- One active invitation per (tenant, normalized_email, inviter) so independent scoped managers
 -- (e.g. Doctor A and Doctor B) can invite the same person to disjoint scopes without collision or leak.
+do $$
+begin
+  if exists (
+    select 1 from pg_indexes
+    where schemaname = 'multitenancy'
+      and tablename = 'invitations'
+      and indexname = 'uq_invitations_active_per_email'
+      and indexdef not ilike '%inviter_user_id%'
+  ) then
+    drop index multitenancy.uq_invitations_active_per_email;
+  end if;
+end $$;
 create unique index if not exists uq_invitations_active_per_email
   on multitenancy.invitations(
     tenant_id,
@@ -43,6 +55,8 @@ create table if not exists multitenancy.invitation_grants (
   created_at timestamptz not null default now(),
   unique(invitation_id, role_id, scope_id)
 );
+-- Idempotent upgrade from v0.3.0 where invitation_grants had no expires_at column
+alter table multitenancy.invitation_grants add column if not exists expires_at timestamptz;
 create unique index if not exists uq_invitation_grants_tenant_wide
   on multitenancy.invitation_grants(invitation_id, role_id) where scope_id is null;
 create index if not exists idx_invitation_grants_invitation on multitenancy.invitation_grants(invitation_id);

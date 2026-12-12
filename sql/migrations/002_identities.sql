@@ -77,6 +77,32 @@ create table if not exists multitenancy.scopes (
 );
 -- Composite unique for FK target (tenant_id, id) — lets app tables FK both columns
 create unique index if not exists uq_scopes_tenant_id on multitenancy.scopes(tenant_id, id);
+-- Idempotent upgrade from v0.3.0 where scopes had no parent_scope_id column/constraints
+alter table multitenancy.scopes add column if not exists parent_scope_id uuid;
+do $$
+begin
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'multitenancy.scopes'::regclass
+      and contype = 'c'
+      and pg_get_constraintdef(oid) ilike '%parent_scope_id%'
+  ) then
+    alter table multitenancy.scopes
+      add constraint chk_scopes_parent_not_self
+      check (parent_scope_id is null or parent_scope_id <> id);
+  end if;
+  if not exists (
+    select 1 from pg_constraint
+    where conrelid = 'multitenancy.scopes'::regclass
+      and contype = 'f'
+      and confrelid = 'multitenancy.scopes'::regclass
+  ) then
+    alter table multitenancy.scopes
+      add constraint fk_scopes_parent
+      foreign key (tenant_id, parent_scope_id)
+      references multitenancy.scopes(tenant_id, id) on delete restrict;
+  end if;
+end $$;
 create index if not exists idx_scopes_tenant_kind on multitenancy.scopes(tenant_id, kind);
 create index if not exists idx_scopes_tenant_parent on multitenancy.scopes(tenant_id, parent_scope_id);
 drop trigger if exists trg_scopes_touch on multitenancy.scopes;
@@ -102,6 +128,15 @@ create index if not exists idx_scope_ancestors_tenant_desc
   on multitenancy.scope_ancestors(tenant_id, descendant_id, ancestor_id);
 create index if not exists idx_scope_ancestors_tenant_anc
   on multitenancy.scope_ancestors(tenant_id, ancestor_id, descendant_id);
+-- Backfill self-ancestor rows (depth 0) for scopes upgraded from v0.3.0
+insert into multitenancy.scope_ancestors (tenant_id, ancestor_id, descendant_id, depth)
+select s.tenant_id, s.id, s.id, 0
+from multitenancy.scopes s
+where not exists (
+  select 1 from multitenancy.scope_ancestors a
+  where a.descendant_id = s.id and a.ancestor_id = s.id
+)
+on conflict (descendant_id, ancestor_id) do nothing;
 
 create or replace function multitenancy.scopes_ancestors_after_insert()
 returns trigger
